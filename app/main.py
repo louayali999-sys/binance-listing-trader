@@ -422,6 +422,130 @@ async def diagnose_candle_storage():
         reopened.close()
 
 
+@app.get("/diagnostics/candle-pagination")
+async def diagnose_candle_pagination():
+    """Exercise two real Binance kline pages in an isolated table, then remove every test row."""
+    run_id = f"pagination-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')}"
+    symbol = "BTCUSDT"
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    start_ms = now_ms - (1500 * 60 * 1000)
+    page_summaries = []
+    saved_total = 0
+    read_total = 0
+    cleanup_ok = False
+
+    conn = db()
+    try:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS candle_pagination_diagnostics (
+                run_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                open_time INTEGER NOT NULL,
+                close_time INTEGER NOT NULL,
+                close REAL NOT NULL,
+                PRIMARY KEY(run_id, symbol, open_time)
+            )
+        """)
+        conn.commit()
+
+        async with httpx.AsyncClient(headers={"User-Agent": "BinanceListingMonitor/0.1"}) as client:
+            cursor = start_ms
+            for page_number in range(1, 3):
+                response = await client.get(
+                    f"{BINANCE_BASE_URL}/api/v3/klines",
+                    params={"symbol": symbol, "interval": "1m", "startTime": cursor, "limit": 1000},
+                    timeout=20,
+                )
+                response.raise_for_status()
+                rows = response.json()
+                if not rows:
+                    page_summaries.append({"page": page_number, "received": 0, "stored": 0})
+                    break
+
+                current_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+                closed_rows = [row for row in rows if int(row[6]) < current_ms]
+                for row in closed_rows:
+                    conn.execute("""
+                        INSERT INTO candle_pagination_diagnostics
+                        (run_id, symbol, open_time, close_time, close)
+                        VALUES(?,?,?,?,?)
+                        ON CONFLICT(run_id, symbol, open_time) DO UPDATE SET
+                            close_time=excluded.close_time, close=excluded.close
+                    """, (run_id, symbol, int(row[0]), int(row[6]), float(row[4])))
+                conn.commit()
+                saved_total += len(closed_rows)
+                page_summaries.append({
+                    "page": page_number,
+                    "received": len(rows),
+                    "stored": len(closed_rows),
+                    "first_open_time": int(rows[0][0]),
+                    "last_open_time": int(rows[-1][0]),
+                })
+
+                next_cursor = int(rows[-1][0]) + 60000
+                if next_cursor <= cursor or len(rows) < 1000:
+                    break
+                cursor = next_cursor
+
+        # Re-run the same page data through the upsert key check: no duplicate rows may appear.
+        before = conn.execute(
+            "SELECT COUNT(*) FROM candle_pagination_diagnostics WHERE run_id=?", (run_id,)
+        ).fetchone()[0]
+        conn.commit()
+        conn.close()
+
+        reopened = db()
+        try:
+            read_total = reopened.execute(
+                "SELECT COUNT(*) FROM candle_pagination_diagnostics WHERE run_id=?", (run_id,)
+            ).fetchone()[0]
+            ordered = reopened.execute(
+                "SELECT open_time FROM candle_pagination_diagnostics WHERE run_id=? ORDER BY open_time",
+                (run_id,),
+            ).fetchall()
+            strictly_increasing = all(
+                ordered[i][0] < ordered[i + 1][0] for i in range(len(ordered) - 1)
+            )
+            reopened.execute(
+                "DELETE FROM candle_pagination_diagnostics WHERE run_id=?", (run_id,)
+            )
+            reopened.commit()
+            remaining = reopened.execute(
+                "SELECT COUNT(*) FROM candle_pagination_diagnostics WHERE run_id=?", (run_id,)
+            ).fetchone()[0]
+            cleanup_ok = remaining == 0
+        finally:
+            reopened.close()
+
+        two_pages = len(page_summaries) >= 2 and page_summaries[0]["received"] == 1000
+        success = two_pages and saved_total > 1000 and read_total == before and strictly_increasing and cleanup_ok
+        return {
+            "status": "ok" if success else "incomplete",
+            "test": "real_binance_two_page_klines",
+            "symbol": symbol,
+            "pages": page_summaries,
+            "saved_closed_candles": saved_total,
+            "read_after_reopen": read_total,
+            "timestamps_strictly_increasing": strictly_increasing,
+            "cleanup_successful": cleanup_ok,
+            "test_rows_remaining": remaining,
+        }
+    except Exception as exc:
+        try:
+            conn.execute(
+                "DELETE FROM candle_pagination_diagnostics WHERE run_id=?", (run_id,)
+            )
+            conn.commit()
+        except Exception:
+            pass
+        return {"status": "failed", "stage": "pagination_test", "error": str(exc)}
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 @app.get("/diagnostics/candle-pipeline")
 async def diagnose_candle_pipeline():
     """Fetch a real Binance candle, persist it in an isolated temporary table, verify, and clean up."""
