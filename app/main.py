@@ -268,7 +268,7 @@ function fmt(v){if(!v)return "—";const d=new Date(v);return Number.isNaN(d.get
 function esc(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 function renderMarkets(){const q=document.getElementById("search").value.trim().toLowerCase();const rows=allMarkets.filter(x=>(x.symbol+" "+x.base_asset+" "+x.quote_asset).toLowerCase().includes(q));document.getElementById("shown").textContent=rows.length+" shown";document.getElementById("markets").innerHTML=rows.length?rows.map(x=>"<tr><td class='mono'><b>"+esc(x.symbol)+"</b></td><td>"+esc(x.base_asset)+"</td><td>"+esc(x.quote_asset)+"</td><td class='status'>"+esc(x.status)+"</td><td class='mono'>"+fmt(x.first_seen)+"</td><td class='mono'>"+fmt(x.last_seen)+"</td></tr>").join(""):"<tr><td colspan='6' class='empty'>No matching markets</td></tr>"}
 async function refresh(){try{const [h,s]=await Promise.all([fetch("/health",{cache:"no-store"}),fetch("/symbols?limit=500",{cache:"no-store"})]);if(!h.ok||!s.ok)throw new Error("API unavailable");const health=await h.json(),data=await s.json();document.getElementById("systemStatus").textContent="Monitor online";document.getElementById("tracked").textContent=health.tracked_symbols.toLocaleString();document.getElementById("lastScan").textContent=fmt(health.last_successful_scan);document.getElementById("interval").textContent=health.poll_seconds+" sec";document.getElementById("eventCount").textContent=(health.newly_observed_total??0).toLocaleString();document.getElementById("candleCount").textContent=(health.stored_candles??0).toLocaleString();document.getElementById("marketsWithCandles").textContent=(health.markets_with_candles??0).toLocaleString();document.getElementById("latestCandle").textContent=health.latest_candle_open_time?fmt(new Date(health.latest_candle_open_time).toISOString()):"—";allMarkets=data.symbols||[];renderMarkets();const ev=health.recent_new_symbols||[];document.getElementById("events").innerHTML=ev.length?ev.map(x=>"<tr><td class='mono'><b>"+esc(x.symbol)+"</b></td><td>"+esc(x.base_asset)+"</td><td class='mono'>"+fmt(x.first_seen)+"</td></tr>").join(""):"<tr><td colspan='3' class='empty'>No newly observed markets yet. The monitor is building its baseline and watching for additions.</td></tr>"}catch(e){document.getElementById("systemStatus").textContent="Connection issue";}}
-document.getElementById("search").addEventListener("input",renderMarkets);async function paperRefresh(){try{const p=await (await fetch("/paper")).json();document.getElementById("paperSummary").textContent="Cash: "+p.cash.toFixed(2)+" | Realized P&L: "+p.pnl.toFixed(2)+" | Closed: "+p.closed+" | Win rate: "+p.win_rate.toFixed(1)+"%";document.getElementById("paperRows").innerHTML=p.trades.map(t=>"<tr><td>"+esc(t.symbol)+"</td><td>"+esc(t.status)+"</td><td>"+t.entry.toFixed(6)+"</td><td>"+(t.exit??0).toFixed(6)+"</td><td>"+(t.pnl??0).toFixed(2)+"</td></tr>").join("")||"<tr><td colspan='5'>Waiting for signals</td></tr>";}catch(e){document.getElementById("paperSummary").textContent="Paper data unavailable";}}refresh();paperRefresh();setInterval(refresh,30000);setInterval(paperRefresh,30000);
+document.getElementById("search").addEventListener("input",renderMarkets);async function paperRefresh(){try{const p=await (await fetch("/paper")).json();document.getElementById("paperSummary").textContent="Cash: $"+p.cash.toFixed(2)+" | Equity: $"+p.equity.toFixed(2)+" | Realized: $"+p.pnl.toFixed(2)+" | Unrealized: $"+p.unrealized_pnl.toFixed(2)+" | Max drawdown: "+p.max_drawdown_pct.toFixed(2)+"% | Closed: "+p.closed+" | Win rate: "+p.win_rate.toFixed(1)+"%";document.getElementById("paperRows").innerHTML=p.trades.map(t=>"<tr><td>"+esc(t.symbol)+"</td><td>"+esc(t.status)+"</td><td>"+t.entry.toFixed(6)+"</td><td>"+(t.exit??0).toFixed(6)+"</td><td>"+(t.pnl??0).toFixed(2)+"</td></tr>").join("")||"<tr><td colspan='5'>Waiting for signals</td></tr>";}catch(e){document.getElementById("paperSummary").textContent="Paper data unavailable";}}refresh();paperRefresh();setInterval(refresh,30000);setInterval(paperRefresh,30000);
 </script></body></html>"""
 
 
@@ -696,6 +696,7 @@ async def list_symbols(limit: int = 100):
 # Paper-only simulator. No exchange account or order endpoints.
 def paper_init(c):
     c.execute("CREATE TABLE IF NOT EXISTS paper_state (id INTEGER PRIMARY KEY, cash REAL NOT NULL)")
+    c.execute("CREATE TABLE IF NOT EXISTS paper_equity (id INTEGER PRIMARY KEY AUTOINCREMENT, checked_at INTEGER NOT NULL, equity REAL NOT NULL)")
     c.execute("INSERT OR IGNORE INTO paper_state VALUES (1,1000)")
     c.execute("CREATE TABLE IF NOT EXISTS paper_cursor (symbol TEXT PRIMARY KEY, t INTEGER NOT NULL)")
     c.execute("""CREATE TABLE IF NOT EXISTS paper_trades (
@@ -750,6 +751,12 @@ def paper_tick(test_conn=None):
                                 c.execute("UPDATE paper_trades SET status='CLOSED',exit=?,pnl=?,closed=? WHERE id=last_insert_rowid()",(exit,pnl,t))
                 c.execute("UPDATE paper_cursor SET t=? WHERE symbol=?",(t,sym))
         c.execute("UPDATE paper_state SET cash=? WHERE id=1",(cash,))
+        open_positions=c.execute("SELECT symbol,qty,entry FROM paper_trades WHERE status='OPEN'").fetchall()
+        market_value=0.0
+        for sym,qty,entry in open_positions:
+            quote=c.execute("SELECT close FROM market_candles WHERE symbol=? ORDER BY open_time DESC LIMIT 1",(sym,)).fetchone()
+            market_value += qty*(quote[0] if quote else entry)*.999*.999
+        c.execute("INSERT INTO paper_equity(checked_at,equity) VALUES(?,?)",(now,cash+market_value))
         c.commit()
     finally:
         if test_conn is None: c.close()
@@ -761,9 +768,27 @@ async def paper_report():
         paper_init(c)
         cash=c.execute("SELECT cash FROM paper_state WHERE id=1").fetchone()[0]
         n,w,pnl=c.execute("SELECT COUNT(*),COALESCE(SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END),0),COALESCE(SUM(pnl),0) FROM paper_trades WHERE status='CLOSED'").fetchone()
+        open_rows=c.execute("SELECT symbol,entry,qty,opened FROM paper_trades WHERE status='OPEN' ORDER BY id DESC").fetchall()
+        open_positions=[]
+        unrealized=0.0
+        market_value=0.0
+        for sym,entry,qty,opened in open_rows:
+            quote=c.execute("SELECT close FROM market_candles WHERE symbol=? ORDER BY open_time DESC LIMIT 1",(sym,)).fetchone()
+            mark=quote[0] if quote else entry
+            liquidation=qty*mark*.999*.999
+            upnl=liquidation-qty*entry*1.001
+            unrealized+=upnl
+            market_value+=liquidation
+            open_positions.append({"symbol":sym,"entry":entry,"mark":mark,"qty":qty,"unrealized_pnl":upnl,"opened":opened})
+        equity=cash+market_value
+        history=[1000.0]+[r[0] for r in c.execute("SELECT equity FROM paper_equity ORDER BY id").fetchall()]+[equity]
+        running_peak=history[0]
+        max_dd=0.0
+        for value in history:
+            running_peak=max(running_peak,value)
+            if running_peak>0: max_dd=max(max_dd,(running_peak-value)/running_peak*100)
         rows=c.execute("SELECT symbol,status,entry,exit,pnl FROM paper_trades ORDER BY id DESC LIMIT 100").fetchall()
-        c.commit()
-        return {"cash":cash,"closed":n,"win_rate":100*w/n if n else 0,"pnl":pnl,"trades":[dict(zip(("symbol","status","entry","exit","pnl"),r)) for r in rows]}
+        return {"cash":cash,"equity":equity,"market_value":market_value,"unrealized_pnl":unrealized,"max_drawdown_pct":max_dd,"closed":n,"win_rate":100*w/n if n else 0,"pnl":pnl,"open_positions":open_positions,"trades":[dict(zip(("symbol","status","entry","exit","pnl"),r)) for r in rows]}
     finally: c.close()
 
 @app.get("/diagnostics/paper")
