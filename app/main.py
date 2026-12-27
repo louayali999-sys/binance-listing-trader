@@ -198,6 +198,7 @@ async def monitor():
             try:
                 await scan_once(client)
                 await collect_recent_listing_candles(client)
+                paper_tick()
             except Exception:
                 log.exception("Monitoring cycle failed; will retry")
             await asyncio.sleep(POLL_SECONDS)
@@ -255,7 +256,8 @@ th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06
  <section class="card"><div class="kicker">Markets with candle data</div><div class="value" id="marketsWithCandles">—</div><div class="hint">Newly observed markets</div></section>
  <section class="card"><div class="kicker">Latest candle (UTC)</div><div class="value" id="latestCandle" style="font-size:18px">—</div><div class="hint">Most recent stored candle</div></section>
 </div>
-<div class="notice">Monitoring mode only. This dashboard does not place trades and does not connect to your Binance account. “First observed” is when this monitor detected a market, not necessarily Binance’s official announcement time.</div>
+<section class="card section"><h2>Paper trading · Virtual USDT</h2><div id="paperSummary" class="hint">Loading…</div><div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Status</th><th>Entry</th><th>Exit</th><th>Net P&amp;L</th></tr></thead><tbody id="paperRows"></tbody></table></div></section>
+<div class="notice">Paper simulation only. This dashboard does not place trades and does not connect to your Binance account. “First observed” is when this monitor detected a market, not necessarily Binance’s official announcement time.</div>
 <section class="card section"><div class="section-head"><h2>Newly observed markets</h2><span class="pill">Latest 20 events</span></div><div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Base asset</th><th>First observed (UTC)</th></tr></thead><tbody id="events"><tr><td colspan="3" class="empty">Loading…</td></tr></tbody></table></div></section>
 <section class="card section"><div class="section-head"><h2>Tracked markets</h2><div class="tools"><input id="search" type="search" placeholder="Search symbol or asset…"><span class="pill" id="shown">0 shown</span></div></div><div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Base asset</th><th>Quote</th><th>Status</th><th>First observed (UTC)</th><th>Last seen (UTC)</th></tr></thead><tbody id="markets"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody></table></div></section>
 <div class="footer">Data source: Binance public market-data API · Dashboard refreshes every 30 seconds · No API keys required</div>
@@ -266,7 +268,7 @@ function fmt(v){if(!v)return "—";const d=new Date(v);return Number.isNaN(d.get
 function esc(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 function renderMarkets(){const q=document.getElementById("search").value.trim().toLowerCase();const rows=allMarkets.filter(x=>(x.symbol+" "+x.base_asset+" "+x.quote_asset).toLowerCase().includes(q));document.getElementById("shown").textContent=rows.length+" shown";document.getElementById("markets").innerHTML=rows.length?rows.map(x=>"<tr><td class='mono'><b>"+esc(x.symbol)+"</b></td><td>"+esc(x.base_asset)+"</td><td>"+esc(x.quote_asset)+"</td><td class='status'>"+esc(x.status)+"</td><td class='mono'>"+fmt(x.first_seen)+"</td><td class='mono'>"+fmt(x.last_seen)+"</td></tr>").join(""):"<tr><td colspan='6' class='empty'>No matching markets</td></tr>"}
 async function refresh(){try{const [h,s]=await Promise.all([fetch("/health",{cache:"no-store"}),fetch("/symbols?limit=500",{cache:"no-store"})]);if(!h.ok||!s.ok)throw new Error("API unavailable");const health=await h.json(),data=await s.json();document.getElementById("systemStatus").textContent="Monitor online";document.getElementById("tracked").textContent=health.tracked_symbols.toLocaleString();document.getElementById("lastScan").textContent=fmt(health.last_successful_scan);document.getElementById("interval").textContent=health.poll_seconds+" sec";document.getElementById("eventCount").textContent=(health.newly_observed_total??0).toLocaleString();document.getElementById("candleCount").textContent=(health.stored_candles??0).toLocaleString();document.getElementById("marketsWithCandles").textContent=(health.markets_with_candles??0).toLocaleString();document.getElementById("latestCandle").textContent=health.latest_candle_open_time?fmt(new Date(health.latest_candle_open_time).toISOString()):"—";allMarkets=data.symbols||[];renderMarkets();const ev=health.recent_new_symbols||[];document.getElementById("events").innerHTML=ev.length?ev.map(x=>"<tr><td class='mono'><b>"+esc(x.symbol)+"</b></td><td>"+esc(x.base_asset)+"</td><td class='mono'>"+fmt(x.first_seen)+"</td></tr>").join(""):"<tr><td colspan='3' class='empty'>No newly observed markets yet. The monitor is building its baseline and watching for additions.</td></tr>"}catch(e){document.getElementById("systemStatus").textContent="Connection issue";}}
-document.getElementById("search").addEventListener("input",renderMarkets);refresh();setInterval(refresh,30000);
+document.getElementById("search").addEventListener("input",renderMarkets);async function paperRefresh(){try{const p=await (await fetch("/paper")).json();document.getElementById("paperSummary").textContent="Cash: "+p.cash.toFixed(2)+" | Realized P&L: "+p.pnl.toFixed(2)+" | Closed: "+p.closed+" | Win rate: "+p.win_rate.toFixed(1)+"%";document.getElementById("paperRows").innerHTML=p.trades.map(t=>"<tr><td>"+esc(t.symbol)+"</td><td>"+esc(t.status)+"</td><td>"+t.entry.toFixed(6)+"</td><td>"+(t.exit??0).toFixed(6)+"</td><td>"+(t.pnl??0).toFixed(2)+"</td></tr>").join("")||"<tr><td colspan='5'>Waiting for signals</td></tr>";}catch(e){document.getElementById("paperSummary").textContent="Paper data unavailable";}}refresh();paperRefresh();setInterval(refresh,30000);setInterval(paperRefresh,30000);
 </script></body></html>"""
 
 
@@ -690,3 +692,69 @@ async def list_symbols(limit: int = 100):
         {"symbol": r[0], "base_asset": r[1], "quote_asset": r[2], "status": r[3],
          "first_seen": r[4], "last_seen": r[5]} for r in rows
     ]}
+
+# Paper-only simulator. No exchange account or order endpoints.
+def paper_init(c):
+    c.execute("CREATE TABLE IF NOT EXISTS paper_state (id INTEGER PRIMARY KEY, cash REAL NOT NULL)")
+    c.execute("INSERT OR IGNORE INTO paper_state VALUES (1,1000)")
+    c.execute("CREATE TABLE IF NOT EXISTS paper_cursor (symbol TEXT PRIMARY KEY, t INTEGER NOT NULL)")
+    c.execute("""CREATE TABLE IF NOT EXISTS paper_trades (
+      id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, status TEXT NOT NULL,
+      entry REAL NOT NULL, qty REAL NOT NULL, exit REAL, pnl REAL,
+      opened INTEGER NOT NULL, closed INTEGER)""")
+
+def paper_tick():
+    c=db()
+    try:
+        paper_init(c)
+        cash=c.execute("SELECT cash FROM paper_state WHERE id=1").fetchone()[0]
+        now=int(datetime.now(timezone.utc).timestamp()*1000)
+        symbols=c.execute("SELECT DISTINCT symbol FROM listing_events").fetchall()
+        for (sym,) in symbols:
+            last=c.execute("SELECT t FROM paper_cursor WHERE symbol=?",(sym,)).fetchone()
+            latest=c.execute("SELECT MAX(open_time) FROM market_candles WHERE symbol=? AND close_time<?",(sym,now)).fetchone()[0]
+            if latest is None: continue
+            if last is None:
+                c.execute("INSERT INTO paper_cursor VALUES (?,?)",(sym,latest))
+                continue
+            rows=c.execute("SELECT open_time,open,high,low,close,volume FROM market_candles WHERE symbol=? AND open_time>? AND close_time<? ORDER BY open_time",(sym,last[0],now)).fetchall()
+            for t,o,h,l,cl,v in rows:
+                pos=c.execute("SELECT id,entry,qty FROM paper_trades WHERE symbol=? AND status='OPEN' LIMIT 1",(sym,)).fetchone()
+                if pos:
+                    ident,entry,qty=pos
+                    stop=entry*.96; target=entry*1.08
+                    if l<=stop or h>=target:
+                        raw=min(o,stop) if l<=stop else max(o,target)
+                        exit=raw*.999
+                        proceeds=qty*exit*.999
+                        pnl=proceeds-qty*entry*1.001
+                        cash+=proceeds
+                        c.execute("UPDATE paper_trades SET status='CLOSED',exit=?,pnl=?,closed=? WHERE id=?",(exit,pnl,t,ident))
+                else:
+                    # Signal from prior closed candle; fill at this candle's open.
+                    hist=c.execute("SELECT open_time,high,close,volume FROM market_candles WHERE symbol=? AND open_time<? ORDER BY open_time DESC LIMIT 21",(sym,t)).fetchall()
+                    if len(hist)==21 and hist[0][0]==t-60000 and hist[0][2]>max(x[1] for x in hist[1:6]) and hist[0][3]>sum(x[3] for x in hist[1:])/20:
+                        exposure=c.execute("SELECT COALESCE(SUM(entry*qty*1.001),0) FROM paper_trades WHERE status='OPEN'").fetchone()[0]
+                        spend=min(cash,(cash+exposure)*.1)
+                        if spend>0 and o>0:
+                            entry=o*1.001; qty=spend/(entry*1.001)
+                            c.execute("INSERT INTO paper_trades(symbol,status,entry,qty,opened) VALUES (?,'OPEN',?,?,?)",(sym,entry,qty,t))
+                            cash-=spend
+                            # Check this entry candle conservatively on next cycle is not possible;
+                            # defer exit checks to subsequent candles.
+                c.execute("UPDATE paper_cursor SET t=? WHERE symbol=?",(t,sym))
+        c.execute("UPDATE paper_state SET cash=? WHERE id=1",(cash,))
+        c.commit()
+    finally: c.close()
+
+@app.get("/paper")
+async def paper_report():
+    c=db()
+    try:
+        paper_init(c)
+        cash=c.execute("SELECT cash FROM paper_state WHERE id=1").fetchone()[0]
+        n,w,pnl=c.execute("SELECT COUNT(*),COALESCE(SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END),0),COALESCE(SUM(pnl),0) FROM paper_trades WHERE status='CLOSED'").fetchone()
+        rows=c.execute("SELECT symbol,status,entry,exit,pnl FROM paper_trades ORDER BY id DESC LIMIT 100").fetchall()
+        c.commit()
+        return {"cash":cash,"closed":n,"win_rate":100*w/n if n else 0,"pnl":pnl,"trades":[dict(zip(("symbol","status","entry","exit","pnl"),r)) for r in rows]}
+    finally: c.close()
