@@ -231,6 +231,9 @@ th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06
  <section class="card"><div class="kicker">Last successful scan</div><div class="value" id="lastScan" style="font-size:18px">—</div><div class="hint">UTC time</div></section>
  <section class="card"><div class="kicker">Scan interval</div><div class="value" id="interval">—</div><div class="hint">Automatic polling</div></section>
  <section class="card"><div class="kicker">Newly observed markets</div><div class="value" id="eventCount">0</div><div class="hint">Since monitoring baseline was created</div></section>
+ <section class="card"><div class="kicker">Stored 1-minute candles</div><div class="value" id="candleCount">—</div><div class="hint">Persisted in the database</div></section>
+ <section class="card"><div class="kicker">Markets with candle data</div><div class="value" id="marketsWithCandles">—</div><div class="hint">Newly observed markets</div></section>
+ <section class="card"><div class="kicker">Latest candle (UTC)</div><div class="value" id="latestCandle" style="font-size:18px">—</div><div class="hint">Most recent stored candle</div></section>
 </div>
 <div class="notice">Monitoring mode only. This dashboard does not place trades and does not connect to your Binance account. “First observed” is when this monitor detected a market, not necessarily Binance’s official announcement time.</div>
 <section class="card section"><div class="section-head"><h2>Newly observed markets</h2><span class="pill">Latest 20 events</span></div><div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Base asset</th><th>First observed (UTC)</th></tr></thead><tbody id="events"><tr><td colspan="3" class="empty">Loading…</td></tr></tbody></table></div></section>
@@ -242,7 +245,7 @@ let allMarkets=[];
 function fmt(v){if(!v)return "—";const d=new Date(v);return Number.isNaN(d.getTime())?v:d.toISOString().replace("T"," ").slice(0,19)}
 function esc(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 function renderMarkets(){const q=document.getElementById("search").value.trim().toLowerCase();const rows=allMarkets.filter(x=>(x.symbol+" "+x.base_asset+" "+x.quote_asset).toLowerCase().includes(q));document.getElementById("shown").textContent=rows.length+" shown";document.getElementById("markets").innerHTML=rows.length?rows.map(x=>"<tr><td class='mono'><b>"+esc(x.symbol)+"</b></td><td>"+esc(x.base_asset)+"</td><td>"+esc(x.quote_asset)+"</td><td class='status'>"+esc(x.status)+"</td><td class='mono'>"+fmt(x.first_seen)+"</td><td class='mono'>"+fmt(x.last_seen)+"</td></tr>").join(""):"<tr><td colspan='6' class='empty'>No matching markets</td></tr>"}
-async function refresh(){try{const [h,s]=await Promise.all([fetch("/health",{cache:"no-store"}),fetch("/symbols?limit=500",{cache:"no-store"})]);if(!h.ok||!s.ok)throw new Error("API unavailable");const health=await h.json(),data=await s.json();document.getElementById("systemStatus").textContent="Monitor online";document.getElementById("tracked").textContent=health.tracked_symbols.toLocaleString();document.getElementById("lastScan").textContent=fmt(health.last_successful_scan);document.getElementById("interval").textContent=health.poll_seconds+" sec";document.getElementById("eventCount").textContent=(health.newly_observed_total??0).toLocaleString();allMarkets=data.symbols||[];renderMarkets();const ev=health.recent_new_symbols||[];document.getElementById("events").innerHTML=ev.length?ev.map(x=>"<tr><td class='mono'><b>"+esc(x.symbol)+"</b></td><td>"+esc(x.base_asset)+"</td><td class='mono'>"+fmt(x.first_seen)+"</td></tr>").join(""):"<tr><td colspan='3' class='empty'>No newly observed markets yet. The monitor is building its baseline and watching for additions.</td></tr>"}catch(e){document.getElementById("systemStatus").textContent="Connection issue";}}
+async function refresh(){try{const [h,s]=await Promise.all([fetch("/health",{cache:"no-store"}),fetch("/symbols?limit=500",{cache:"no-store"})]);if(!h.ok||!s.ok)throw new Error("API unavailable");const health=await h.json(),data=await s.json();document.getElementById("systemStatus").textContent="Monitor online";document.getElementById("tracked").textContent=health.tracked_symbols.toLocaleString();document.getElementById("lastScan").textContent=fmt(health.last_successful_scan);document.getElementById("interval").textContent=health.poll_seconds+" sec";document.getElementById("eventCount").textContent=(health.newly_observed_total??0).toLocaleString();document.getElementById("candleCount").textContent=(health.stored_candles??0).toLocaleString();document.getElementById("marketsWithCandles").textContent=(health.markets_with_candles??0).toLocaleString();document.getElementById("latestCandle").textContent=health.latest_candle_open_time?fmt(new Date(health.latest_candle_open_time).toISOString()):"—";allMarkets=data.symbols||[];renderMarkets();const ev=health.recent_new_symbols||[];document.getElementById("events").innerHTML=ev.length?ev.map(x=>"<tr><td class='mono'><b>"+esc(x.symbol)+"</b></td><td>"+esc(x.base_asset)+"</td><td class='mono'>"+fmt(x.first_seen)+"</td></tr>").join(""):"<tr><td colspan='3' class='empty'>No newly observed markets yet. The monitor is building its baseline and watching for additions.</td></tr>"}catch(e){document.getElementById("systemStatus").textContent="Connection issue";}}
 document.getElementById("search").addEventListener("input",renderMarkets);refresh();setInterval(refresh,30000);
 </script></body></html>"""
 
@@ -259,6 +262,9 @@ async def health():
         count = conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0]
         state = dict(conn.execute("SELECT key, value FROM scan_state").fetchall())
         total_events = conn.execute("SELECT COUNT(*) FROM listing_events").fetchone()[0]
+        candle_stats = conn.execute(
+            "SELECT COUNT(*), COUNT(DISTINCT symbol), MAX(open_time) FROM market_candles"
+        ).fetchone()
         recent = conn.execute(
             "SELECT symbol, base_asset, first_seen FROM listing_events ORDER BY id DESC LIMIT 20"
         ).fetchall()
@@ -271,6 +277,9 @@ async def health():
         "last_successful_scan": state.get("last_successful_scan"),
         "last_scan_count": int(state["last_scan_count"]) if state.get("last_scan_count") else None,
         "newly_observed_total": total_events,
+        "stored_candles": candle_stats[0],
+        "markets_with_candles": candle_stats[1],
+        "latest_candle_open_time": candle_stats[2],
         "recent_new_symbols": [
             {"symbol": r[0], "base_asset": r[1], "first_seen": r[2]} for r in recent
         ],
@@ -295,6 +304,42 @@ async def list_events(limit: int = 100):
          "candles_1m": r[4], "latest_candle_open_time": r[5]} for r in rows
     ]}
 
+
+
+@app.get("/diagnostics/klines")
+async def diagnose_klines():
+    """Check Binance public klines access without changing the production database."""
+    async with httpx.AsyncClient(headers={"User-Agent": "BinanceListingMonitor/0.1"}) as client:
+        try:
+            response = await client.get(
+                f"{BINANCE_BASE_URL}/api/v3/klines",
+                params={"symbol": "BTCUSDT", "interval": "1m", "limit": 1},
+                timeout=15,
+            )
+            response.raise_for_status()
+            rows = response.json()
+            return {
+                "status": "ok",
+                "http_status": response.status_code,
+                "symbol": "BTCUSDT",
+                "interval": "1m",
+                "candles_received": len(rows),
+                "sample_open_time": rows[0][0] if rows else None,
+                "database_modified": False,
+            }
+        except httpx.HTTPStatusError as exc:
+            return {
+                "status": "failed",
+                "http_status": exc.response.status_code,
+                "error": "Binance rejected the public klines request",
+                "database_modified": False,
+            }
+        except (httpx.HTTPError, ValueError) as exc:
+            return {
+                "status": "failed",
+                "error": str(exc),
+                "database_modified": False,
+            }
 
 @app.get("/candles/{symbol}")
 async def list_candles(symbol: str, limit: int = 1500):
