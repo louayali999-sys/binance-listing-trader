@@ -194,7 +194,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Binance Listing Monitor", version="0.2.0")
+app = FastAPI(title="Binance Listing Monitor", version="0.3.0", lifespan=lifespan)
 
 
 DASHBOARD_HTML = """<!doctype html>
