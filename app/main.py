@@ -402,6 +402,78 @@ async def diagnose_candle_storage():
         reopened.close()
 
 
+@app.get("/diagnostics/candle-pipeline")
+async def diagnose_candle_pipeline():
+    """Fetch a real Binance candle, persist it in an isolated temporary table, verify, and clean up."""
+    async with httpx.AsyncClient(headers={"User-Agent": "BinanceListingMonitor/0.1"}) as client:
+        response = await client.get(
+            f"{BINANCE_BASE_URL}/api/v3/klines",
+            params={"symbol": "BTCUSDT", "interval": "1m", "limit": 1},
+            timeout=15,
+        )
+        response.raise_for_status()
+        rows = response.json()
+    if not rows:
+        return {"status": "failed", "stage": "binance_fetch", "reason": "No candle returned"}
+
+    row = rows[0]
+    values = (
+        "BTCUSDT", int(row[0]), float(row[1]), float(row[2]), float(row[3]),
+        float(row[4]), float(row[5]), int(row[6]), float(row[7]), int(row[8]),
+    )
+    conn = db()
+    try:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS candle_pipeline_diagnostics (
+                symbol TEXT NOT NULL, open_time INTEGER NOT NULL,
+                open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL,
+                close REAL NOT NULL, volume REAL NOT NULL, close_time INTEGER NOT NULL,
+                quote_volume REAL NOT NULL, trade_count INTEGER NOT NULL,
+                PRIMARY KEY(symbol, open_time)
+            )
+        """)
+        conn.execute("""
+            INSERT OR REPLACE INTO candle_pipeline_diagnostics
+            (symbol, open_time, open, high, low, close, volume, close_time, quote_volume, trade_count)
+            VALUES(?,?,?,?,?,?,?,?,?,?)
+        """, values)
+        conn.commit()
+    finally:
+        conn.close()
+
+    reopened = db()
+    try:
+        saved = reopened.execute(
+            "SELECT symbol, open_time, close, trade_count FROM candle_pipeline_diagnostics WHERE symbol=? AND open_time=?",
+            ("BTCUSDT", int(row[0])),
+        ).fetchone()
+        read_ok = saved is not None and saved[0] == "BTCUSDT" and saved[1] == int(row[0])
+        reopened.execute(
+            "DELETE FROM candle_pipeline_diagnostics WHERE symbol=? AND open_time=?",
+            ("BTCUSDT", int(row[0])),
+        )
+        reopened.commit()
+        remaining = reopened.execute(
+            "SELECT COUNT(*) FROM candle_pipeline_diagnostics WHERE symbol=? AND open_time=?",
+            ("BTCUSDT", int(row[0])),
+        ).fetchone()[0]
+        cleanup_ok = remaining == 0
+        return {
+            "status": "ok" if read_ok and cleanup_ok else "failed",
+            "source": "Binance public klines",
+            "symbol": "BTCUSDT",
+            "interval": "1m",
+            "binance_http_status": response.status_code,
+            "candle_received": True,
+            "database_write_committed": True,
+            "read_after_reopen": read_ok,
+            "cleanup_successful": cleanup_ok,
+            "test_rows_remaining": remaining,
+        }
+    finally:
+        reopened.close()
+
+
 @app.get("/diagnostics/klines")
 async def diagnose_klines():
     """Check Binance public klines access without changing the production database."""
