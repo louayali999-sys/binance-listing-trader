@@ -13,7 +13,9 @@ from fastapi import FastAPI
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("listing-monitor")
 
-BINANCE_BASE_URL = os.getenv("BINANCE_BASE_URL", "https://api.binance.com")
+# Binance public market-data-only endpoint; supports /api/v3/exchangeInfo without account credentials.
+# Keep BINANCE_BASE_URL configurable for a future approved endpoint change.
+BINANCE_BASE_URL = os.getenv("BINANCE_BASE_URL", "https://data-api.binance.vision")
 POLL_SECONDS = max(30, int(os.getenv("POLL_SECONDS", "60")))
 DB_PATH = os.getenv("DB_PATH", "/data/listings.db")
 Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
