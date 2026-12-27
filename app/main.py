@@ -9,16 +9,17 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("listing-monitor")
 
-# Binance public market-data-only endpoint; supports /api/v3/exchangeInfo without account credentials.
-# Keep BINANCE_BASE_URL configurable for a future approved endpoint change.
+# Public Binance market-data endpoint; no account credentials are required.
 BINANCE_BASE_URL = os.getenv("BINANCE_BASE_URL", "https://data-api.binance.vision")
 POLL_SECONDS = max(30, int(os.getenv("POLL_SECONDS", "60")))
 DB_PATH = os.getenv("DB_PATH", "/data/listings.db")
 Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+
 
 def db():
     conn = sqlite3.connect(DB_PATH)
@@ -32,8 +33,24 @@ def db():
             last_seen TEXT NOT NULL
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS listing_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL,
+            base_asset TEXT NOT NULL,
+            quote_asset TEXT NOT NULL,
+            first_seen TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS scan_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+    """)
     conn.commit()
     return conn
+
 
 async def fetch_symbols(client: httpx.AsyncClient):
     response = await client.get(f"{BINANCE_BASE_URL}/api/v3/exchangeInfo", timeout=20)
@@ -46,6 +63,7 @@ async def fetch_symbols(client: httpx.AsyncClient):
         and item.get("isSpotTradingAllowed", False)
     ]
 
+
 async def scan_once(client: httpx.AsyncClient):
     symbols = await fetch_symbols(client)
     now = datetime.now(timezone.utc).isoformat()
@@ -53,7 +71,6 @@ async def scan_once(client: httpx.AsyncClient):
     conn = db()
     try:
         existing = {row[0] for row in conn.execute("SELECT symbol FROM symbols")}
-        # First run establishes a baseline; it does not label all existing markets as new.
         for item in symbols:
             symbol = item["symbol"]
             if symbol not in existing:
@@ -61,10 +78,30 @@ async def scan_once(client: httpx.AsyncClient):
                     "INSERT INTO symbols(symbol, base_asset, quote_asset, status, first_seen, last_seen) VALUES(?,?,?,?,?,?)",
                     (symbol, item["baseAsset"], item["quoteAsset"], item["status"], now, now)
                 )
+                # The first scan creates a baseline; only later discoveries become events.
                 if existing:
                     added.append(symbol)
+                    conn.execute(
+                        "INSERT INTO listing_events(symbol, base_asset, quote_asset, first_seen) VALUES(?,?,?,?)",
+                        (symbol, item["baseAsset"], item["quoteAsset"], now)
+                    )
             else:
-                conn.execute("UPDATE symbols SET last_seen=?, status=? WHERE symbol=?", (now, item["status"], symbol))
+                conn.execute(
+                    "UPDATE symbols SET last_seen=?, status=? WHERE symbol=?",
+                    (now, item["status"], symbol)
+                )
+        conn.execute(
+            "INSERT INTO scan_state(key, value) VALUES('last_successful_scan', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (now,)
+        )
+        conn.execute(
+            "INSERT INTO scan_state(key, value) VALUES('last_scan_count', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(len(symbols)),)
+        )
+        conn.execute(
+            "INSERT INTO scan_state(key, value) VALUES('last_new_symbols', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(added),)
+        )
         conn.commit()
     finally:
         conn.close()
@@ -73,6 +110,7 @@ async def scan_once(client: httpx.AsyncClient):
     else:
         log.info("Scan complete: %d active Spot USDT symbols; new=%d", len(symbols), len(added))
     return {"scanned": len(symbols), "new_symbols": added, "checked_at": now}
+
 
 async def monitor():
     await asyncio.sleep(2)
@@ -84,6 +122,7 @@ async def monitor():
                 log.exception("Binance scan failed; will retry")
             await asyncio.sleep(POLL_SECONDS)
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     task = asyncio.create_task(monitor())
@@ -94,20 +133,89 @@ async def lifespan(app: FastAPI):
     except asyncio.CancelledError:
         pass
 
-app = FastAPI(title="Binance Listing Monitor", version="0.1.0", lifespan=lifespan)
 
-@app.get("/")
-async def root():
-    return {"service": "binance-listing-monitor", "status": "running", "mode": "monitor-only"}
+app = FastAPI(title="Binance Listing Monitor", version="0.2.0")
+
+
+DASHBOARD_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b1220">
+<title>Binance Listing Trader | Dashboard</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1220;--panel:#121c2d;--line:#24334a;--muted:#91a2bb;--text:#edf3fb;--green:#2dd4a7;--red:#fb7185;--blue:#7cb7ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif}
+.wrap{max-width:1200px;margin:auto;padding:28px 22px 48px}.top{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:24px;flex-wrap:wrap}
+h1{font-size:24px;margin:0;letter-spacing:-.5px}.sub{color:var(--muted);margin-top:5px}.pill{border:1px solid var(--line);padding:7px 11px;border-radius:99px;color:var(--muted);font-size:12px}
+.dot{display:inline-block;width:8px;height:8px;background:var(--green);border-radius:50%;margin-right:7px}
+.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;min-width:0}
+.kicker{color:var(--muted);font-size:12px}.value{font-size:28px;font-weight:700;margin-top:7px;letter-spacing:-.5px}.hint{color:var(--muted);font-size:12px;margin-top:4px}
+.section{margin-top:16px}.section-head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap}
+h2{font-size:16px;margin:0}.tools{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+input{background:#0b1423;color:var(--text);border:1px solid var(--line);border-radius:9px;padding:10px 12px;min-width:220px;outline:none}
+input:focus{border-color:var(--blue)}button{background:#1b2a40;color:var(--text);border:1px solid var(--line);padding:9px 12px;border-radius:9px;cursor:pointer}
+.table-wrap{overflow:auto}table{width:100%;border-collapse:collapse;min-width:620px}th,td{text-align:left;padding:12px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em;font-weight:600}td{font-size:13px}
+.mono{font-variant-numeric:tabular-nums;font-family:ui-monospace,SFMono-Regular,monospace}.status{color:var(--green)}.empty{color:var(--muted);padding:22px;text-align:center}
+.footer{color:var(--muted);font-size:11px;margin-top:20px}.notice{border:1px solid #594b2b;background:#241f13;color:#e8d39a;padding:12px 14px;border-radius:10px;margin:16px 0;font-size:12px}
+@media(max-width:850px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:480px){.wrap{padding:20px 14px}.grid{gap:9px}.card{padding:14px}.value{font-size:23px}h1{font-size:20px}}
+</style>
+</head>
+<body><main class="wrap">
+<header class="top"><div><h1>Binance Listing Trader</h1><div class="sub">Spot USDT market monitor · Live dashboard</div></div><div class="pill"><span class="dot"></span><span id="systemStatus">Connecting…</span></div></header>
+<div class="grid">
+ <section class="card"><div class="kicker">Tracked Spot USDT pairs</div><div class="value" id="tracked">—</div><div class="hint">Currently active markets in the database</div></section>
+ <section class="card"><div class="kicker">Last successful scan</div><div class="value" id="lastScan" style="font-size:18px">—</div><div class="hint">UTC time</div></section>
+ <section class="card"><div class="kicker">Scan interval</div><div class="value" id="interval">—</div><div class="hint">Automatic polling</div></section>
+ <section class="card"><div class="kicker">Newly observed markets</div><div class="value" id="eventCount">0</div><div class="hint">Since monitoring baseline was created</div></section>
+</div>
+<div class="notice">Monitoring mode only. This dashboard does not place trades and does not connect to your Binance account. “First observed” is when this monitor detected a market, not necessarily Binance’s official announcement time.</div>
+<section class="card section"><div class="section-head"><h2>Newly observed markets</h2><span class="pill">Latest 20 events</span></div><div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Base asset</th><th>First observed (UTC)</th></tr></thead><tbody id="events"><tr><td colspan="3" class="empty">Loading…</td></tr></tbody></table></div></section>
+<section class="card section"><div class="section-head"><h2>Tracked markets</h2><div class="tools"><input id="search" type="search" placeholder="Search symbol or asset…"><span class="pill" id="shown">0 shown</span></div></div><div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Base asset</th><th>Quote</th><th>Status</th><th>First observed (UTC)</th><th>Last seen (UTC)</th></tr></thead><tbody id="markets"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody></table></div></section>
+<div class="footer">Data source: Binance public market-data API · Dashboard refreshes every 30 seconds · No API keys required</div>
+</main>
+<script>
+let allMarkets=[];
+function fmt(v){if(!v)return "—";const d=new Date(v);return Number.isNaN(d.getTime())?v:d.toISOString().replace("T"," ").slice(0,19)}
+function esc(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function renderMarkets(){const q=document.getElementById("search").value.trim().toLowerCase();const rows=allMarkets.filter(x=>(x.symbol+" "+x.base_asset+" "+x.quote_asset).toLowerCase().includes(q));document.getElementById("shown").textContent=rows.length+" shown";document.getElementById("markets").innerHTML=rows.length?rows.map(x=>"<tr><td class='mono'><b>"+esc(x.symbol)+"</b></td><td>"+esc(x.base_asset)+"</td><td>"+esc(x.quote_asset)+"</td><td class='status'>"+esc(x.status)+"</td><td class='mono'>"+fmt(x.first_seen)+"</td><td class='mono'>"+fmt(x.last_seen)+"</td></tr>").join(""):"<tr><td colspan='6' class='empty'>No matching markets</td></tr>"}
+async function refresh(){try{const [h,s]=await Promise.all([fetch("/health",{cache:"no-store"}),fetch("/symbols?limit=500",{cache:"no-store"})]);if(!h.ok||!s.ok)throw new Error("API unavailable");const health=await h.json(),data=await s.json();document.getElementById("systemStatus").textContent="Monitor online";document.getElementById("tracked").textContent=health.tracked_symbols.toLocaleString();document.getElementById("lastScan").textContent=fmt(health.last_successful_scan);document.getElementById("interval").textContent=health.poll_seconds+" sec";document.getElementById("eventCount").textContent=(health.newly_observed_total??0).toLocaleString();allMarkets=data.symbols||[];renderMarkets();const ev=health.recent_new_symbols||[];document.getElementById("events").innerHTML=ev.length?ev.map(x=>"<tr><td class='mono'><b>"+esc(x.symbol)+"</b></td><td>"+esc(x.base_asset)+"</td><td class='mono'>"+fmt(x.first_seen)+"</td></tr>").join(""):"<tr><td colspan='3' class='empty'>No newly observed markets yet. The monitor is building its baseline and watching for additions.</td></tr>"}catch(e){document.getElementById("systemStatus").textContent="Connection issue";}}
+document.getElementById("search").addEventListener("input",renderMarkets);refresh();setInterval(refresh,30000);
+</script></body></html>"""
+
+
+@app.get("/", response_class=HTMLResponse)
+async def dashboard():
+    return DASHBOARD_HTML
+
 
 @app.get("/health")
 async def health():
     conn = db()
     try:
         count = conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0]
+        state = dict(conn.execute("SELECT key, value FROM scan_state").fetchall())
+        total_events = conn.execute("SELECT COUNT(*) FROM listing_events").fetchone()[0]
+        recent = conn.execute(
+            "SELECT symbol, base_asset, first_seen FROM listing_events ORDER BY id DESC LIMIT 20"
+        ).fetchall()
     finally:
         conn.close()
-    return {"status": "ok", "tracked_symbols": count, "poll_seconds": POLL_SECONDS}
+    return {
+        "status": "ok",
+        "tracked_symbols": count,
+        "poll_seconds": POLL_SECONDS,
+        "last_successful_scan": state.get("last_successful_scan"),
+        "last_scan_count": int(state["last_scan_count"]) if state.get("last_scan_count") else None,
+        "newly_observed_total": total_events,
+        "recent_new_symbols": [
+            {"symbol": r[0], "base_asset": r[1], "first_seen": r[2]} for r in recent
+        ],
+    }
+
 
 @app.get("/symbols")
 async def list_symbols(limit: int = 100):
@@ -115,12 +223,12 @@ async def list_symbols(limit: int = 100):
     conn = db()
     try:
         rows = conn.execute(
-            "SELECT symbol, base_asset, quote_asset, status, first_seen, last_seen FROM symbols ORDER BY first_seen DESC LIMIT ?",
-            (limit,)
+            "SELECT symbol, base_asset, quote_asset, status, first_seen, last_seen "
+            "FROM symbols ORDER BY first_seen DESC LIMIT ?", (limit,)
         ).fetchall()
     finally:
         conn.close()
     return {"count": len(rows), "symbols": [
-        {"symbol": r[0], "base_asset": r[1], "quote_asset": r[2], "status": r[3], "first_seen": r[4], "last_seen": r[5]}
-        for r in rows
+        {"symbol": r[0], "base_asset": r[1], "quote_asset": r[2], "status": r[3],
+         "first_seen": r[4], "last_seen": r[5]} for r in rows
     ]}
