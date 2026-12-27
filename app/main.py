@@ -152,17 +152,26 @@ async def collect_recent_listing_candles(client: httpx.AsyncClient):
                 )
                 response.raise_for_status()
                 rows = response.json()
-                for row in rows:
+                # Never persist the currently forming minute. It would otherwise be frozen
+                # by INSERT OR IGNORE before Binance publishes its final OHLCV values.
+                now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+                closed_rows = [row for row in rows if int(row[6]) < now_ms]
+                for row in closed_rows:
                     conn.execute(
-                        """INSERT OR IGNORE INTO market_candles
+                        """INSERT INTO market_candles
                         (symbol, open_time, open, high, low, close, volume, close_time, quote_volume, trade_count)
-                        VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                        VALUES(?,?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(symbol, open_time) DO UPDATE SET
+                            open=excluded.open, high=excluded.high, low=excluded.low,
+                            close=excluded.close, volume=excluded.volume,
+                            close_time=excluded.close_time, quote_volume=excluded.quote_volume,
+                            trade_count=excluded.trade_count""",
                         (symbol, int(row[0]), float(row[1]), float(row[2]), float(row[3]),
                          float(row[4]), float(row[5]), int(row[6]), float(row[7]), int(row[8]))
                     )
-                if rows:
+                if closed_rows:
                     conn.commit()
-                    log.info("Stored %d one-minute candles for %s", len(rows), symbol)
+                    log.info("Stored %d closed one-minute candles for %s", len(closed_rows), symbol)
             except httpx.HTTPStatusError as exc:
                 log.warning("Kline request for %s returned HTTP %s", symbol, exc.response.status_code)
             except (httpx.HTTPError, ValueError, TypeError, IndexError):
