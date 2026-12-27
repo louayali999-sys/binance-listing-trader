@@ -819,16 +819,18 @@ async def diagnose_paper():
 
 
 @app.get("/diagnostics/listing-announcements")
-async def diagnose_listing_announcements():
-    """Inspect Binance's public listing-announcement archive and article detail format."""
+async def diagnose_listing_announcements(page_no: int = 1, page_size: int = 100):
+    """Inspect a paginated slice of Binance's public Spot listing-announcement archive."""
     list_url = "https://www.binance.com/bapi/composite/v1/public/cms/article/list/query"
     detail_url = "https://www.binance.com/bapi/composite/v1/public/cms/article/detail/query"
     headers = {"User-Agent": "Mozilla/5.0 BinanceListingResearch/1.0", "clienttype": "web"}
-    async with httpx.AsyncClient(headers=headers, timeout=20) as client:
+    page_no = min(max(page_no, 1), 100)
+    page_size = min(max(page_size, 1), 100)
+    async with httpx.AsyncClient(headers=headers, timeout=25) as client:
         try:
             response = await client.get(
                 list_url,
-                params={"type": 1, "catalogId": 48, "pageNo": 1, "pageSize": 20},
+                params={"type": 1, "catalogId": 48, "pageNo": page_no, "pageSize": page_size},
             )
             response.raise_for_status()
             payload = response.json()
@@ -848,24 +850,28 @@ async def diagnose_listing_announcements():
                     detail_url, params={"articleCode": article.get("code")}
                 )
                 detail_response.raise_for_status()
-                detail_payload = detail_response.json()
-                detail_data = detail_payload.get("data", {})
+                detail_data = detail_response.json().get("data", {})
+                body = detail_data.get("body", "") if isinstance(detail_data, dict) else ""
                 detail = {
                     "article_title": article.get("title"),
                     "article_code": article.get("code"),
                     "release_date_ms": article.get("releaseDate"),
-                    "detail_top_level_keys": list(detail_data.keys()) if isinstance(detail_data, dict) else [],
-                    "detail_preview": str(detail_data)[:1800],
+                    "detail_keys": list(detail_data.keys()) if isinstance(detail_data, dict) else [],
+                    "body_preview": str(body)[:6000],
+                    "pairs": detail_data.get("pairs") if isinstance(detail_data, dict) else None,
                 }
             return {
                 "status": "ok",
                 "source": "Binance official public announcement CMS",
                 "catalog_id": 48,
+                "page_no": page_no,
+                "page_size": page_size,
                 "catalog_total": catalog.get("total"),
                 "articles_received": len(articles),
+                "candidate_count": len(candidates),
                 "candidate_new_coin_announcements": [
                     {"title": a.get("title"), "code": a.get("code"), "release_date_ms": a.get("releaseDate")}
-                    for a in candidates[:5]
+                    for a in candidates
                 ],
                 "detail": detail,
             }
