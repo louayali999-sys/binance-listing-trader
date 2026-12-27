@@ -306,6 +306,52 @@ async def list_events(limit: int = 100):
 
 
 
+@app.get("/diagnostics/storage")
+async def diagnose_storage():
+    """Verify SQLite write, commit, close, reopen, read, and cleanup on the mounted database."""
+    marker = f"storage-check-{datetime.now(timezone.utc).isoformat()}"
+    conn = db()
+    try:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS storage_diagnostics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                marker TEXT NOT NULL,
+                checked_at TEXT NOT NULL
+            )
+        """)
+        conn.execute(
+            "INSERT INTO storage_diagnostics(marker, checked_at) VALUES(?, ?)",
+            (marker, datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    reopened = db()
+    try:
+        row = reopened.execute(
+            "SELECT marker, checked_at FROM storage_diagnostics WHERE marker=?",
+            (marker,),
+        ).fetchone()
+        if row is None:
+            return {"status": "failed", "write_committed": True, "read_after_reopen": False}
+        reopened.execute("DELETE FROM storage_diagnostics WHERE marker=?", (marker,))
+        reopened.commit()
+        remaining = reopened.execute(
+            "SELECT COUNT(*) FROM storage_diagnostics WHERE marker=?", (marker,)
+        ).fetchone()[0]
+        return {
+            "status": "ok" if remaining == 0 else "failed",
+            "database_path": DB_PATH,
+            "write_committed": True,
+            "read_after_reopen": True,
+            "cleanup_successful": remaining == 0,
+            "checked_at": row[1],
+        }
+    finally:
+        reopened.close()
+
+
 @app.get("/diagnostics/klines")
 async def diagnose_klines():
     """Check Binance public klines access without changing the production database."""
