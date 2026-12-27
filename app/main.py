@@ -48,6 +48,21 @@ def db():
             value TEXT NOT NULL
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS market_candles (
+            symbol TEXT NOT NULL,
+            open_time INTEGER NOT NULL,
+            open REAL NOT NULL,
+            high REAL NOT NULL,
+            low REAL NOT NULL,
+            close REAL NOT NULL,
+            volume REAL NOT NULL,
+            close_time INTEGER NOT NULL,
+            quote_volume REAL NOT NULL,
+            trade_count INTEGER NOT NULL,
+            PRIMARY KEY(symbol, open_time)
+        )
+    """)
     conn.commit()
     return conn
 
@@ -112,14 +127,59 @@ async def scan_once(client: httpx.AsyncClient):
     return {"scanned": len(symbols), "new_symbols": added, "checked_at": now}
 
 
+async def collect_recent_listing_candles(client: httpx.AsyncClient):
+    """Backfill and maintain 1-minute candles for newly observed markets for 24 hours."""
+    cutoff_ms = int(datetime.now(timezone.utc).timestamp() * 1000) - 24 * 60 * 60 * 1000
+    cutoff = datetime.fromtimestamp(cutoff_ms / 1000, timezone.utc).isoformat()
+    conn = db()
+    try:
+        events = conn.execute(
+            "SELECT symbol, first_seen FROM listing_events WHERE first_seen >= ? ORDER BY id DESC LIMIT 20",
+            (cutoff,)
+        ).fetchall()
+        for symbol, first_seen in events:
+            last = conn.execute(
+                "SELECT MAX(open_time) FROM market_candles WHERE symbol=?", (symbol,)
+            ).fetchone()[0]
+            start_ms = (int(last) + 60000) if last is not None else int(
+                datetime.fromisoformat(first_seen).timestamp() * 1000
+            )
+            try:
+                response = await client.get(
+                    f"{BINANCE_BASE_URL}/api/v3/klines",
+                    params={"symbol": symbol, "interval": "1m", "startTime": start_ms, "limit": 1000},
+                    timeout=20,
+                )
+                response.raise_for_status()
+                rows = response.json()
+                for row in rows:
+                    conn.execute(
+                        """INSERT OR IGNORE INTO market_candles
+                        (symbol, open_time, open, high, low, close, volume, close_time, quote_volume, trade_count)
+                        VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                        (symbol, int(row[0]), float(row[1]), float(row[2]), float(row[3]),
+                         float(row[4]), float(row[5]), int(row[6]), float(row[7]), int(row[8]))
+                    )
+                if rows:
+                    conn.commit()
+                    log.info("Stored %d one-minute candles for %s", len(rows), symbol)
+            except httpx.HTTPStatusError as exc:
+                log.warning("Kline request for %s returned HTTP %s", symbol, exc.response.status_code)
+            except (httpx.HTTPError, ValueError, TypeError, IndexError):
+                log.exception("Could not collect one-minute candles for %s", symbol)
+    finally:
+        conn.close()
+
+
 async def monitor():
     await asyncio.sleep(2)
     async with httpx.AsyncClient(headers={"User-Agent": "BinanceListingMonitor/0.1"}) as client:
         while True:
             try:
                 await scan_once(client)
+                await collect_recent_listing_candles(client)
             except Exception:
-                log.exception("Binance scan failed; will retry")
+                log.exception("Monitoring cycle failed; will retry")
             await asyncio.sleep(POLL_SECONDS)
 
 
@@ -215,6 +275,47 @@ async def health():
             {"symbol": r[0], "base_asset": r[1], "first_seen": r[2]} for r in recent
         ],
     }
+
+
+@app.get("/events")
+async def list_events(limit: int = 100):
+    limit = min(max(limit, 1), 500)
+    conn = db()
+    try:
+        rows = conn.execute(
+            """SELECT e.symbol, e.base_asset, e.quote_asset, e.first_seen,
+                      COUNT(c.open_time), MAX(c.open_time)
+               FROM listing_events e LEFT JOIN market_candles c ON c.symbol=e.symbol
+               GROUP BY e.id ORDER BY e.id DESC LIMIT ?""", (limit,)
+        ).fetchall()
+    finally:
+        conn.close()
+    return {"count": len(rows), "events": [
+        {"symbol": r[0], "base_asset": r[1], "quote_asset": r[2], "first_seen": r[3],
+         "candles_1m": r[4], "latest_candle_open_time": r[5]} for r in rows
+    ]}
+
+
+@app.get("/candles/{symbol}")
+async def list_candles(symbol: str, limit: int = 1500):
+    symbol = symbol.upper()
+    limit = min(max(limit, 1), 2000)
+    conn = db()
+    try:
+        rows = conn.execute(
+            """SELECT open_time, open, high, low, close, volume, close_time,
+                      quote_volume, trade_count
+               FROM market_candles WHERE symbol=? ORDER BY open_time DESC LIMIT ?""",
+            (symbol, limit)
+        ).fetchall()
+    finally:
+        conn.close()
+    rows.reverse()
+    return {"symbol": symbol, "interval": "1m", "count": len(rows), "candles": [
+        {"open_time": r[0], "open": r[1], "high": r[2], "low": r[3], "close": r[4],
+         "volume": r[5], "close_time": r[6], "quote_volume": r[7], "trade_count": r[8]}
+        for r in rows
+    ]}
 
 
 @app.get("/symbols")
