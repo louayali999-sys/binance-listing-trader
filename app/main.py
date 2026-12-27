@@ -128,7 +128,7 @@ async def scan_once(client: httpx.AsyncClient):
 
 
 async def collect_recent_listing_candles(client: httpx.AsyncClient):
-    """Backfill and maintain 1-minute candles for newly observed markets for 24 hours."""
+    """Backfill closed 1-minute candles for newly observed markets, paging through recent history."""
     cutoff_ms = int(datetime.now(timezone.utc).timestamp() * 1000) - 24 * 60 * 60 * 1000
     cutoff = datetime.fromtimestamp(cutoff_ms / 1000, timezone.utc).isoformat()
     conn = db()
@@ -144,38 +144,49 @@ async def collect_recent_listing_candles(client: httpx.AsyncClient):
             start_ms = (int(last) + 60000) if last is not None else int(
                 datetime.fromisoformat(first_seen).timestamp() * 1000
             )
-            try:
-                response = await client.get(
-                    f"{BINANCE_BASE_URL}/api/v3/klines",
-                    params={"symbol": symbol, "interval": "1m", "startTime": start_ms, "limit": 1000},
-                    timeout=20,
-                )
-                response.raise_for_status()
-                rows = response.json()
-                # Never persist the currently forming minute. It would otherwise be frozen
-                # by INSERT OR IGNORE before Binance publishes its final OHLCV values.
-                now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-                closed_rows = [row for row in rows if int(row[6]) < now_ms]
-                for row in closed_rows:
-                    conn.execute(
-                        """INSERT INTO market_candles
-                        (symbol, open_time, open, high, low, close, volume, close_time, quote_volume, trade_count)
-                        VALUES(?,?,?,?,?,?,?,?,?,?)
-                        ON CONFLICT(symbol, open_time) DO UPDATE SET
-                            open=excluded.open, high=excluded.high, low=excluded.low,
-                            close=excluded.close, volume=excluded.volume,
-                            close_time=excluded.close_time, quote_volume=excluded.quote_volume,
-                            trade_count=excluded.trade_count""",
-                        (symbol, int(row[0]), float(row[1]), float(row[2]), float(row[3]),
-                         float(row[4]), float(row[5]), int(row[6]), float(row[7]), int(row[8]))
+            # A 24-hour window can contain 1,440 one-minute candles. Page until caught up,
+            # but cap each cycle to avoid monopolizing the monitor if an API behaves oddly.
+            for _page in range(3):
+                try:
+                    response = await client.get(
+                        f"{BINANCE_BASE_URL}/api/v3/klines",
+                        params={"symbol": symbol, "interval": "1m", "startTime": start_ms, "limit": 1000},
+                        timeout=20,
                     )
-                if closed_rows:
-                    conn.commit()
-                    log.info("Stored %d closed one-minute candles for %s", len(closed_rows), symbol)
-            except httpx.HTTPStatusError as exc:
-                log.warning("Kline request for %s returned HTTP %s", symbol, exc.response.status_code)
-            except (httpx.HTTPError, ValueError, TypeError, IndexError):
-                log.exception("Could not collect one-minute candles for %s", symbol)
+                    response.raise_for_status()
+                    rows = response.json()
+                    if not rows:
+                        break
+                    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+                    closed_rows = [row for row in rows if int(row[6]) < now_ms]
+                    for row in closed_rows:
+                        conn.execute(
+                            """INSERT INTO market_candles
+                            (symbol, open_time, open, high, low, close, volume, close_time, quote_volume, trade_count)
+                            VALUES(?,?,?,?,?,?,?,?,?,?)
+                            ON CONFLICT(symbol, open_time) DO UPDATE SET
+                                open=excluded.open, high=excluded.high, low=excluded.low,
+                                close=excluded.close, volume=excluded.volume,
+                                close_time=excluded.close_time, quote_volume=excluded.quote_volume,
+                                trade_count=excluded.trade_count""",
+                            (symbol, int(row[0]), float(row[1]), float(row[2]), float(row[3]),
+                             float(row[4]), float(row[5]), int(row[6]), float(row[7]), int(row[8]))
+                        )
+                    if closed_rows:
+                        conn.commit()
+                        log.info("Stored %d closed one-minute candles for %s", len(closed_rows), symbol)
+                    # Advance from the final API row, including an open candle, so the next
+                    # cycle can revisit it after it closes rather than repeatedly fetching it.
+                    next_start = int(rows[-1][0]) + 60000
+                    if next_start <= start_ms or len(rows) < 1000:
+                        break
+                    start_ms = next_start
+                except httpx.HTTPStatusError as exc:
+                    log.warning("Kline request for %s returned HTTP %s", symbol, exc.response.status_code)
+                    break
+                except (httpx.HTTPError, ValueError, TypeError, IndexError):
+                    log.exception("Could not collect one-minute candles for %s", symbol)
+                    break
     finally:
         conn.close()
 
