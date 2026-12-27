@@ -816,3 +816,59 @@ async def diagnose_paper():
         ok=opened==1 and row is not None and row[0]=='CLOSED' and row[1]>0 and abs(cash-1000-row[1])<0.00001
         return {"status":"ok" if ok else "failed","opened":opened,"trade":row,"cash":cash,"isolated":True}
     finally: c.close()
+
+
+@app.get("/diagnostics/listing-announcements")
+async def diagnose_listing_announcements():
+    """Inspect Binance's public listing-announcement archive and article detail format."""
+    list_url = "https://www.binance.com/bapi/composite/v1/public/cms/article/list/query"
+    detail_url = "https://www.binance.com/bapi/composite/v1/public/cms/article/detail/query"
+    headers = {"User-Agent": "Mozilla/5.0 BinanceListingResearch/1.0", "clienttype": "web"}
+    async with httpx.AsyncClient(headers=headers, timeout=20) as client:
+        try:
+            response = await client.get(
+                list_url,
+                params={"type": 1, "catalogId": 48, "pageNo": 1, "pageSize": 20},
+            )
+            response.raise_for_status()
+            payload = response.json()
+            catalogs = payload.get("data", {}).get("catalogs", [])
+            catalog = next((x for x in catalogs if x.get("catalogId") == 48), {})
+            articles = catalog.get("articles", [])
+            candidates = [
+                a for a in articles
+                if "will list" in a.get("title", "").lower()
+                and "futures" not in a.get("title", "").lower()
+                and "bstocks" not in a.get("title", "").lower()
+            ]
+            detail = None
+            if candidates:
+                article = candidates[0]
+                detail_response = await client.get(
+                    detail_url, params={"articleCode": article.get("code")}
+                )
+                detail_response.raise_for_status()
+                detail_payload = detail_response.json()
+                detail_data = detail_payload.get("data", {})
+                detail = {
+                    "article_title": article.get("title"),
+                    "article_code": article.get("code"),
+                    "release_date_ms": article.get("releaseDate"),
+                    "detail_top_level_keys": list(detail_data.keys()) if isinstance(detail_data, dict) else [],
+                    "detail_preview": str(detail_data)[:1800],
+                }
+            return {
+                "status": "ok",
+                "source": "Binance official public announcement CMS",
+                "catalog_id": 48,
+                "catalog_total": catalog.get("total"),
+                "articles_received": len(articles),
+                "candidate_new_coin_announcements": [
+                    {"title": a.get("title"), "code": a.get("code"), "release_date_ms": a.get("releaseDate")}
+                    for a in candidates[:5]
+                ],
+                "detail": detail,
+            }
+        except Exception as exc:
+            log.exception("Binance listing announcement diagnostic failed")
+            return {"status": "failed", "error": str(exc)}
