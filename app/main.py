@@ -703,8 +703,8 @@ def paper_init(c):
       entry REAL NOT NULL, qty REAL NOT NULL, exit REAL, pnl REAL,
       opened INTEGER NOT NULL, closed INTEGER)""")
 
-def paper_tick():
-    c=db()
+def paper_tick(test_conn=None):
+    c=test_conn if test_conn is not None else db()
     try:
         paper_init(c)
         cash=c.execute("SELECT cash FROM paper_state WHERE id=1").fetchone()[0]
@@ -751,7 +751,8 @@ def paper_tick():
                 c.execute("UPDATE paper_cursor SET t=? WHERE symbol=?",(t,sym))
         c.execute("UPDATE paper_state SET cash=? WHERE id=1",(cash,))
         c.commit()
-    finally: c.close()
+    finally:
+        if test_conn is None: c.close()
 
 @app.get("/paper")
 async def paper_report():
@@ -763,4 +764,30 @@ async def paper_report():
         rows=c.execute("SELECT symbol,status,entry,exit,pnl FROM paper_trades ORDER BY id DESC LIMIT 100").fetchall()
         c.commit()
         return {"cash":cash,"closed":n,"win_rate":100*w/n if n else 0,"pnl":pnl,"trades":[dict(zip(("symbol","status","entry","exit","pnl"),r)) for r in rows]}
+    finally: c.close()
+
+@app.get("/diagnostics/paper")
+async def diagnose_paper():
+    import sqlite3
+    c=sqlite3.connect(":memory:")
+    try:
+        c.execute("CREATE TABLE listing_events(symbol TEXT)")
+        c.execute("CREATE TABLE market_candles(symbol TEXT, open_time INTEGER, open REAL, high REAL, low REAL, close REAL, volume REAL, close_time INTEGER)")
+        c.execute("INSERT INTO listing_events VALUES ('TEST')")
+        paper_init(c)
+        base=1600000000000
+        for i in range(21):
+            c.execute("INSERT INTO market_candles VALUES (?,?,?,?,?,?,?,?)",('TEST',base+i*60000,100,101,99,102 if i==20 else 100,30 if i==20 else 10,base+i*60000+59999))
+        c.execute("INSERT INTO paper_cursor VALUES (?,?)",('TEST',base+20*60000))
+        c.execute("INSERT INTO market_candles VALUES (?,?,?,?,?,?,?,?)",('TEST',base+21*60000,102,104,101,103,20,base+21*60000+59999))
+        c.commit()
+        paper_tick(c)
+        opened=c.execute("SELECT COUNT(*) FROM paper_trades WHERE status='OPEN'").fetchone()[0]
+        c.execute("INSERT INTO market_candles VALUES (?,?,?,?,?,?,?,?)",('TEST',base+22*60000,103,112,102,110,20,base+22*60000+59999))
+        c.commit()
+        paper_tick(c)
+        row=c.execute("SELECT status,pnl FROM paper_trades").fetchone()
+        cash=c.execute("SELECT cash FROM paper_state WHERE id=1").fetchone()[0]
+        ok=opened==1 and row is not None and row[0]=='CLOSED' and row[1]>0 and abs(cash-1000-row[1])<0.00001
+        return {"status":"ok" if ok else "failed","opened":opened,"trade":row,"cash":cash,"isolated":True}
     finally: c.close()
