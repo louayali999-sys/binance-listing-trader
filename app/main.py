@@ -825,7 +825,7 @@ async def diagnose_listing_announcements(page_no: int = 1, page_size: int = 100)
     detail_url = "https://www.binance.com/bapi/composite/v1/public/cms/article/detail/query"
     headers = {"User-Agent": "Mozilla/5.0 BinanceListingResearch/1.0", "clienttype": "web"}
     page_no = min(max(page_no, 1), 100)
-    page_size = min(max(page_size, 1), 100)
+    page_size = min(max(page_size, 1), 20)
     async with httpx.AsyncClient(headers=headers, timeout=25) as client:
         try:
             response = await client.get(
