@@ -352,6 +352,56 @@ async def diagnose_storage():
         reopened.close()
 
 
+@app.get("/diagnostics/candle-storage")
+async def diagnose_candle_storage():
+    """Verify the market_candles table can commit, reopen, read, and clean up a test row."""
+    test_symbol = "__DIAGNOSTIC_TEST_ONLY__"
+    test_open_time = int(datetime.now(timezone.utc).timestamp() * 1000)
+    test_row = (
+        test_symbol, test_open_time, 1.0, 1.0, 1.0, 1.0, 0.0,
+        test_open_time + 59999, 0.0, 0,
+    )
+    conn = db()
+    try:
+        conn.execute(
+            """INSERT INTO market_candles
+            (symbol, open_time, open, high, low, close, volume, close_time, quote_volume, trade_count)
+            VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            test_row,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    reopened = db()
+    try:
+        row = reopened.execute(
+            "SELECT symbol, open_time FROM market_candles WHERE symbol=? AND open_time=?",
+            (test_symbol, test_open_time),
+        ).fetchone()
+        read_ok = row == (test_symbol, test_open_time)
+        reopened.execute(
+            "DELETE FROM market_candles WHERE symbol=? AND open_time=?",
+            (test_symbol, test_open_time),
+        )
+        reopened.commit()
+        remaining = reopened.execute(
+            "SELECT COUNT(*) FROM market_candles WHERE symbol=? AND open_time=?",
+            (test_symbol, test_open_time),
+        ).fetchone()[0]
+        cleanup_ok = remaining == 0
+        return {
+            "status": "ok" if read_ok and cleanup_ok else "failed",
+            "table": "market_candles",
+            "write_committed": True,
+            "read_after_reopen": read_ok,
+            "cleanup_successful": cleanup_ok,
+            "test_row_remaining": remaining,
+        }
+    finally:
+        reopened.close()
+
+
 @app.get("/diagnostics/klines")
 async def diagnose_klines():
     """Check Binance public klines access without changing the production database."""
