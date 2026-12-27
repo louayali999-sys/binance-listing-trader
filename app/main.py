@@ -257,7 +257,7 @@ th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06
  <section class="card"><div class="kicker">Latest candle (UTC)</div><div class="value" id="latestCandle" style="font-size:18px">—</div><div class="hint">Most recent stored candle</div></section>
 </div>
 <section class="card section"><h2>Paper trading · Virtual USDT</h2><div id="paperSummary" class="hint">Loading…</div><div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Status</th><th>Entry</th><th>Exit</th><th>Net P&amp;L</th></tr></thead><tbody id="paperRows"></tbody></table></div></section>
-<div class="notice">Paper simulation only. This dashboard does not place trades and does not connect to your Binance account. “First observed” is when this monitor detected a market, not necessarily Binance’s official announcement time.</div>
+<div class="notice">Paper simulation only. This dashboard does not place real trades and does not connect to your Binance account. “First observed” is when this monitor detected a market, not necessarily Binance’s official announcement time.</div>
 <section class="card section"><div class="section-head"><h2>Newly observed markets</h2><span class="pill">Latest 20 events</span></div><div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Base asset</th><th>First observed (UTC)</th></tr></thead><tbody id="events"><tr><td colspan="3" class="empty">Loading…</td></tr></tbody></table></div></section>
 <section class="card section"><div class="section-head"><h2>Tracked markets</h2><div class="tools"><input id="search" type="search" placeholder="Search symbol or asset…"><span class="pill" id="shown">0 shown</span></div></div><div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Base asset</th><th>Quote</th><th>Status</th><th>First observed (UTC)</th><th>Last seen (UTC)</th></tr></thead><tbody id="markets"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody></table></div></section>
 <div class="footer">Data source: Binance public market-data API · Dashboard refreshes every 30 seconds · No API keys required</div>
@@ -740,8 +740,14 @@ def paper_tick():
                             entry=o*1.001; qty=spend/(entry*1.001)
                             c.execute("INSERT INTO paper_trades(symbol,status,entry,qty,opened) VALUES (?,'OPEN',?,?,?)",(sym,entry,qty,t))
                             cash-=spend
-                            # Check this entry candle conservatively on next cycle is not possible;
-                            # defer exit checks to subsequent candles.
+                            stop=entry*.96; target=entry*1.08
+                            if l<=stop or h>=target:
+                                raw=min(o,stop) if l<=stop else max(o,target)
+                                exit=raw*.999
+                                proceeds=qty*exit*.999
+                                pnl=proceeds-qty*entry*1.001
+                                cash+=proceeds
+                                c.execute("UPDATE paper_trades SET status='CLOSED',exit=?,pnl=?,closed=? WHERE id=last_insert_rowid()",(exit,pnl,t))
                 c.execute("UPDATE paper_cursor SET t=? WHERE symbol=?",(t,sym))
         c.execute("UPDATE paper_state SET cash=? WHERE id=1",(cash,))
         c.commit()
