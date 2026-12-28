@@ -63,6 +63,22 @@ def db():
             PRIMARY KEY(symbol, open_time)
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS listing_depth_capture (
+            symbol TEXT PRIMARY KEY, detected_at_ms INTEGER NOT NULL,
+            started_at_ms INTEGER, finished_at_ms INTEGER, status TEXT NOT NULL,
+            samples INTEGER NOT NULL DEFAULT 0, last_error TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS listing_depth_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL,
+            captured_at_ms INTEGER NOT NULL, last_update_id INTEGER,
+            bids_json TEXT NOT NULL, asks_json TEXT NOT NULL,
+            bid_quote_depth REAL NOT NULL, ask_quote_depth REAL NOT NULL,
+            UNIQUE(symbol, captured_at_ms)
+        )
+    """)
     conn.commit()
     return conn
 
@@ -191,12 +207,72 @@ async def collect_recent_listing_candles(client: httpx.AsyncClient):
         conn.close()
 
 
+# Order-book research is isolated from the existing paper-trading engine.
+_depth_tasks = {}
+
+async def capture_listing_orderbook(symbol: str, detected_at_ms: int):
+    conn=db()
+    try:
+        conn.execute("""INSERT INTO listing_depth_capture(symbol,detected_at_ms,started_at_ms,status,samples)
+                        VALUES(?,?,?,'running',0) ON CONFLICT(symbol) DO NOTHING""",
+                     (symbol,detected_at_ms,int(datetime.now(timezone.utc).timestamp()*1000)))
+        conn.commit()
+    finally:
+        conn.close()
+    started=int(datetime.now(timezone.utc).timestamp()*1000)
+    samples=0
+    async with httpx.AsyncClient(headers={"User-Agent":"ListingDepthResearch/1.0"},timeout=8) as client:
+        while int(datetime.now(timezone.utc).timestamp()*1000)-started < 600000:
+            captured=int(datetime.now(timezone.utc).timestamp()*1000)
+            try:
+                response=await client.get(f"{BINANCE_BASE_URL}/api/v3/depth",
+                    params={"symbol":symbol,"limit":100},timeout=8)
+                response.raise_for_status()
+                payload=response.json()
+                bids=payload.get("bids",[]); asks=payload.get("asks",[])
+                bid_depth=sum(float(p)*float(q) for p,q in bids)
+                ask_depth=sum(float(p)*float(q) for p,q in asks)
+                conn=db()
+                try:
+                    conn.execute("""INSERT OR IGNORE INTO listing_depth_snapshots
+                        (symbol,captured_at_ms,last_update_id,bids_json,asks_json,bid_quote_depth,ask_quote_depth)
+                        VALUES(?,?,?,?,?,?,?)""",(symbol,captured,payload.get("lastUpdateId"),
+                        json.dumps(bids,separators=(",",":")),json.dumps(asks,separators=(",",":")),
+                        bid_depth,ask_depth))
+                    samples+=1
+                    conn.execute("UPDATE listing_depth_capture SET samples=?,last_error=NULL WHERE symbol=?",(samples,symbol))
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception as exc:
+                conn=db()
+                try:
+                    conn.execute("UPDATE listing_depth_capture SET last_error=? WHERE symbol=?",(str(exc)[:300],symbol))
+                    conn.commit()
+                finally:
+                    conn.close()
+                log.warning("Depth capture failed for %s: %s",symbol,exc)
+            await asyncio.sleep(1)
+    conn=db()
+    try:
+        conn.execute("UPDATE listing_depth_capture SET status='complete',finished_at_ms=?,samples=? WHERE symbol=?",
+            (int(datetime.now(timezone.utc).timestamp()*1000),samples,symbol))
+        conn.commit()
+    finally:
+        conn.close()
+    log.info("ORDERBOOK_CAPTURE_COMPLETE %s samples=%d",symbol,samples)
+
+
 async def monitor():
     await asyncio.sleep(2)
     async with httpx.AsyncClient(headers={"User-Agent": "BinanceListingMonitor/0.1"}) as client:
         while True:
             try:
-                await scan_once(client)
+                scan=await scan_once(client)
+                for symbol in scan.get("new_symbols",[]):
+                    if symbol not in _depth_tasks or _depth_tasks[symbol].done():
+                        detected=int(datetime.now(timezone.utc).timestamp()*1000)
+                        _depth_tasks[symbol]=asyncio.create_task(capture_listing_orderbook(symbol,detected))
                 await collect_recent_listing_candles(client)
                 await historical_listing_import_tick(client)
                 await research_candle_import_tick(client)
@@ -1797,3 +1873,110 @@ async def historical_listing_research_status():
         rows=conn.execute("SELECT title,release_date_ms,classification,page_no,asset_hint FROM research_announcements ORDER BY release_date_ms DESC LIMIT 20").fetchall()
         return {"status":"ok","source":"Binance official Spot listing announcement CMS","saved_announcements":total,"target":100,"next_archive_page":page,"latest_saved":[{"title":r[0],"release_date_ms":r[1],"classification":r[2],"page":r[3],"asset_hint":r[4]} for r in rows]}
     finally: conn.close()
+
+
+@app.get("/research/listings/depth-status")
+async def listing_depth_status():
+    conn=db()
+    try:
+        captures=conn.execute("""SELECT c.symbol,c.detected_at_ms,c.started_at_ms,c.finished_at_ms,c.status,c.samples,c.last_error,
+            (SELECT COUNT(*) FROM listing_depth_snapshots s WHERE s.symbol=c.symbol),
+            (SELECT MIN(captured_at_ms) FROM listing_depth_snapshots s WHERE s.symbol=c.symbol),
+            (SELECT MAX(captured_at_ms) FROM listing_depth_snapshots s WHERE s.symbol=c.symbol)
+            FROM listing_depth_capture c ORDER BY c.detected_at_ms DESC LIMIT 50""").fetchall()
+        return {"status":"ok","sampling_interval_seconds":1,"capture_window_minutes":10,"depth_levels_per_side":100,
+            "timing_note":"Capture starts when the monitor first detects the new symbol, not at the official first trade. It therefore cannot claim to cover the true first 10 listing minutes.",
+            "captures":[{"symbol":r[0],"detected_at_ms":r[1],"started_at_ms":r[2],"finished_at_ms":r[3],
+                "capture_status":r[4],"samples_recorded":r[5],"last_error":r[6],"stored_snapshots":r[7],
+                "first_snapshot_ms":r[8],"last_snapshot_ms":r[9]} for r in captures]}
+    finally:
+        conn.close()
+
+
+def _simulate_buy(asks, budget):
+    remaining=float(budget); qty=0.0; spent=0.0
+    for p,q in sorted(((float(x[0]),float(x[1])) for x in asks),key=lambda z:z[0]):
+        take=min(remaining,p*q)
+        if take<=0: break
+        qty+=take/p; spent+=take; remaining-=take
+        if remaining<1e-8: break
+    return {"filled_quote":spent,"fill_fraction":spent/max(float(budget),1e-12),
+            "base_qty_after_fee":qty*0.999,"vwap":spent/qty if qty else None,
+            "unfilled_quote":max(0,float(budget)-spent)}
+
+
+def _simulate_target_sell(bids, qty, target):
+    remaining=float(qty); sold=0.0; proceeds=0.0
+    eligible=sorted(((float(x[0]),float(x[1])) for x in bids if float(x[0])>=target),key=lambda z:z[0],reverse=True)
+    for p,q in eligible:
+        take=min(remaining,q); sold+=take; proceeds+=take*p; remaining-=take
+        if remaining<1e-12: break
+    return {"filled_qty":sold,"fill_fraction":sold/max(float(qty),1e-12),
+            "gross_quote":proceeds,"net_quote_after_fee":proceeds*0.999,
+            "average_exit":proceeds/sold if sold else None,"unfilled_qty":remaining}
+
+
+@app.get("/research/listings/depth-simulation")
+async def listing_depth_simulation(symbol: str, budgets: str = "100,500,1000"):
+    symbol=symbol.upper()
+    try:
+        sizes=[float(x) for x in budgets.split(",") if float(x)>0][:3]
+    except Exception:
+        return {"status":"error","message":"budgets must be comma-separated positive USDT amounts"}
+    conn=db()
+    try:
+        cap=conn.execute("SELECT detected_at_ms,started_at_ms,finished_at_ms,status,samples FROM listing_depth_capture WHERE symbol=?",(symbol,)).fetchone()
+        if not cap:
+            return {"status":"not_found","symbol":symbol,"message":"No live order-book capture exists for this symbol yet."}
+        snaps=conn.execute("""SELECT captured_at_ms,bids_json,asks_json FROM listing_depth_snapshots
+            WHERE symbol=? ORDER BY captured_at_ms""",(symbol,)).fetchall()
+    finally:
+        conn.close()
+    if not snaps:
+        return {"status":"collecting","symbol":symbol,"capture_status":cap[3],"samples":cap[4]}
+    first_ts,first_bids_json,first_asks_json=snaps[0]
+    results=[]
+    for budget in sizes:
+        entry=_simulate_buy(json.loads(first_asks_json),budget)
+        targets=[]
+        if entry["vwap"]:
+            for multiple in (2,3,4,5,10,20):
+                target=entry["vwap"]*multiple
+                best=None
+                for ts,bids_json,_ in snaps[1:]:
+                    sell=_simulate_target_sell(json.loads(bids_json),entry["base_qty_after_fee"],target)
+                    if sell["fill_fraction"]>0:
+                        item={"multiple":multiple,"target_price":target,"snapshot_at_ms":ts,**sell,
+                            "net_pnl_usdt":sell["net_quote_after_fee"]-budget,
+                            "net_return_pct":(sell["net_quote_after_fee"]/budget-1)*100}
+                        if best is None or item["net_quote_after_fee"]>best["net_quote_after_fee"]:
+                            best=item
+                targets.append(best or {"multiple":multiple,"target_price":target,"filled_qty":0,
+                    "fill_fraction":0,"net_quote_after_fee":0,"net_pnl_usdt":-budget,"net_return_pct":-100})
+        results.append({"budget_usdt":budget,"entry":entry,"target_exits":targets})
+    return {"status":"ok","symbol":symbol,"capture_status":cap[3],"samples":len(snaps),
+        "detected_at_ms":cap[0],"capture_started_at_ms":cap[1],"capture_finished_at_ms":cap[2],
+        "first_snapshot_at_ms":first_ts,"entry_assumption":"Market buy consumes first captured asks; 0.1% buy fee is deducted from received base quantity.",
+        "exit_assumption":"For each target, scans later captured snapshots and simulates selling only into bids at or above the target; 0.1% sell fee is deducted. Best observed net proceeds are reported.",
+        "limitations":"REST snapshots are sampled about once per second, not a sequence-reconstructed WebSocket order book. The first snapshot occurs after monitor detection, not necessarily at the official listing open. This is a paper estimate, not a guaranteed fill or full historical order-book replay.",
+        "budgets":results}
+
+
+@app.get("/research/listings/depth-report", response_class=HTMLResponse)
+async def listing_depth_report():
+    data=await listing_depth_status()
+    rows=[]
+    for x in data["captures"]:
+        rows.append("<tr><td>"+x["symbol"]+"</td><td>"+x["capture_status"]+"</td><td>"+str(x["samples_recorded"])+"</td><td>"+(str(x["last_error"] or "—"))+"</td></tr>")
+    html="""<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>مراقبة دفتر أوامر العملات الجديدة</title><style>body{font-family:Arial,sans-serif;background:#10151f;color:#edf2f7;padding:22px;line-height:1.8}
+    main{max-width:1050px;margin:auto}.card{background:#1b2635;border:1px solid #344154;border-radius:12px;padding:16px;margin:14px 0}
+    table{border-collapse:collapse;width:100%;background:#1b2635}td,th{padding:11px;border-bottom:1px solid #344154;text-align:right}
+    th{background:#26364b}.muted{color:#b7c4d4;font-size:13px}a{color:#8dc5ff}</style></head><body><main>
+    <h1>مراقبة دفتر أوامر العملات الجديدة</h1>
+    <p>النظام يحفظ لقطة من عروض الشراء والبيع تقريباً كل ثانية، ولمدة 10 دقائق لكل عملة يكتشفها حديثاً. بعدها نستطيع محاكاة شراء 100 و500 و1000 USDT وقياس كمية البيع المتاحة عند أهداف سعرية مختلفة.</p>
+    <div class="card"><b>تنبيه مهم:</b> يبدأ التسجيل عند اكتشاف النظام للعملة، وليس بالضرورة عند أول صفقة رسمية على Binance. لذلك لا نعتبره حتى الآن قياساً لأول 10 دقائق من الإدراج الحقيقي. كما أن اللقطات الدورية لا تعادل إعادة بناء دفتر أوامر لحظياً متصلاً.</div>
+    <table><thead><tr><th>العملة</th><th>حالة التسجيل</th><th>اللقطات المحفوظة</th><th>آخر خطأ</th></tr></thead><tbody>"""+("".join(rows) or "<tr><td colspan='4'>لم يتم رصد عملة جديدة بعد تفعيل هذه المرحلة.</td></tr>")+"""</tbody></table>
+    <p class="muted">لتحليل عملة: أضف الرمز إلى الرابط <code>/research/listings/depth-simulation?symbol=ABCUSDT</code> مع استبدال ABCUSDT بالرمز المطلوب. <a href="/">الداشبورد</a></p>
+    </main></body></html>"""
+    return HTMLResponse(html)
