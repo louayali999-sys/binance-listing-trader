@@ -1394,6 +1394,47 @@ async def historical_first10_study(minute: int = 0):
         conn.close()
 
 
+@app.get("/research/listings/first10-report", response_class=HTMLResponse)
+async def historical_first10_report():
+    data=await historical_first10_study(minute=0)
+    summary=data.get("summary_by_minute") or {}
+    rows=[]
+    for m in range(1,11):
+        x=summary.get(str(m),{})
+        rows.append("<tr><td>"+str(m)+"</td>"+ "".join(
+            "<td>"+str(x.get(k+"_peak_count","—"))+"</td><td>"+str(x.get(k+"_close_count","—"))+"</td>"
+            for k in ("4x","5x","10x","20x"))+"</tr>")
+    body="".join(rows)
+    html="""<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>دراسة أول 10 دقائق</title><style>
+    body{font-family:Arial,sans-serif;background:#10151f;color:#edf2f7;margin:0;padding:22px}
+    main{max-width:1100px;margin:auto}h1{font-size:26px}p{line-height:1.8;color:#c4cedb}
+    .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+    .card{background:#1b2635;padding:16px;border-radius:12px}.n{font-size:28px;font-weight:bold}
+    .muted{font-size:13px;color:#aab7c7} .tablewrap{overflow:auto;margin-top:18px}
+    table{border-collapse:collapse;width:100%;min-width:800px;background:#1b2635}
+    th,td{padding:12px;text-align:center;border-bottom:1px solid #344154}
+    th{background:#26364b} .note{background:#26364b;padding:14px;border-radius:10px;margin:18px 0}
+    a{color:#8dc5ff}</style></head><body><main>
+    <h1>دراسة أداء العملات في أول 10 دقائق</h1>
+    <p>درسنا """+str(data.get("sample_size",0))+""" عملة لديها 10 شموع دقيقة متتالية من بداية التداول. الجدول يوضح كم عملة وصلت إلى كل هدف.</p>
+    <div class="cards">
+    <div class="card"><div class="muted">عدد العملات المدروسة</div><div class="n">"""+str(data.get("sample_size",0))+"""</div></div>
+    <div class="card"><div class="muted">4 أضعاف أو أكثر خلال 10 دقائق</div><div class="n">"""+str(summary.get("10",{}).get("4x_peak_count","—"))+"""</div></div>
+    <div class="card"><div class="muted">10 أضعاف أو أكثر</div><div class="n">"""+str(summary.get("10",{}).get("10x_peak_count","—"))+"""</div></div>
+    <div class="card"><div class="muted">20 ضعفاً أو أكثر</div><div class="n">"""+str(summary.get("10",{}).get("20x_peak_count","—"))+"""</div></div></div>
+    <div class="note"><b>كيف تقرأ الجدول؟</b><br>
+    "لمست الهدف" تعني أن أعلى سعر داخل الشموع وصل إليه ولو للحظة. "أغلقت عند الهدف" تعني أن إغلاق شمعة دقيقة وصل إليه أو تجاوزه. الأرقام تراكمية: الدقيقة 5 تشمل الدقائق 1 إلى 5.<br>
+    هذه نتائج نظرية من الشموع، وليست أرباحاً مضمونة أو إثباتاً أن أمر شراء أو بيع كان سينفذ فعلياً.</div>
+    <div class="tablewrap"><table><thead><tr><th rowspan="2">حتى الدقيقة</th>
+    <th colspan="2">4 أضعاف</th><th colspan="2">5 أضعاف</th><th colspan="2">10 أضعاف</th><th colspan="2">20 ضعفاً</th></tr>
+    <tr><th>لمست</th><th>إغلاق</th><th>لمست</th><th>إغلاق</th><th>لمست</th><th>إغلاق</th><th>لمست</th><th>إغلاق</th></tr></thead><tbody>"""+body+"""</tbody></table></div>
+    <p class="muted">المصدر: بيانات الشموع التاريخية المخزنة في نظام مراقبة الإدراجات. <a href="/">العودة إلى الداشبورد</a></p>
+    </main></body></html>"""
+    return HTMLResponse(html)
+
+
 @app.get("/research/listings/candle-status")
 async def historical_listing_candle_status():
     conn=db()
