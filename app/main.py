@@ -1138,6 +1138,54 @@ async def research_candle_import_tick(client):
         await asyncio.sleep(0.15)
 
 
+@app.get("/research/listings/metrics")
+async def historical_listing_metrics():
+    import statistics
+    conn=db()
+    try:
+        jobs=conn.execute("""SELECT article_code,symbol,start_time_ms,candle_count
+                             FROM research_listing_jobs WHERE status='complete'
+                             ORDER BY start_time_ms DESC""").fetchall()
+        results=[]
+        for code,symbol,start_ms,count in jobs:
+            rows=conn.execute("""SELECT open_time,open,high,low,close,volume,quote_volume,trade_count
+                                 FROM research_market_candles WHERE article_code=? ORDER BY open_time""",(code,)).fetchall()
+            if not rows:
+                continue
+            first=float(rows[0][1])
+            if first<=0:
+                continue
+            peak_i=max(range(len(rows)),key=lambda i:float(rows[i][2]))
+            peak=float(rows[peak_i][2])
+            after_lows=[float(x[3]) for x in rows[peak_i:]]
+            trough=min(after_lows) if after_lows else peak
+            final=float(rows[-1][4])
+            def ret_at(minutes):
+                i=min(minutes-1,len(rows)-1)
+                return (float(rows[i][4])/first-1)*100 if rows[i][4] else None
+            results.append({"symbol":symbol,"listing_start_ms":start_ms,"candles":len(rows),
+                "first_open":first,"peak_high":peak,"peak_gain_pct":(peak/first-1)*100,
+                "minutes_to_peak":(int(rows[peak_i][0])-int(rows[0][0]))//60000,
+                "lowest_low_after_peak":trough,"peak_to_trough_pct":(trough/peak-1)*100,
+                "peak_to_24h_close_pct":(final/peak-1)*100,
+                "return_5m_pct":ret_at(5),"return_15m_pct":ret_at(15),
+                "return_30m_pct":ret_at(30),"return_1h_pct":ret_at(60),
+                "return_4h_pct":ret_at(240),"return_24h_pct":ret_at(1440),
+                "quote_volume_24h":sum(float(x[6]) for x in rows),
+                "trades_24h":sum(int(x[7]) for x in rows)})
+        def med(key):
+            vals=[x[key] for x in results if x.get(key) is not None]
+            return statistics.median(vals) if vals else None
+        return {"status":"ok","sample_size":len(results),
+            "median_peak_gain_pct":med("peak_gain_pct"),
+            "median_minutes_to_peak":med("minutes_to_peak"),
+            "median_peak_to_trough_pct":med("peak_to_trough_pct"),
+            "median_peak_to_24h_close_pct":med("peak_to_24h_close_pct"),
+            "results":results[:100]}
+    finally:
+        conn.close()
+
+
 @app.get("/research/listings/candle-status")
 async def historical_listing_candle_status():
     conn=db()
