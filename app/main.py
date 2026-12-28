@@ -1057,7 +1057,7 @@ async def research_candle_import_tick(client):
         rows=conn.execute("""SELECT article_code,title,asset_hint,body_text FROM research_announcements
                              ORDER BY release_date_ms DESC""").fetchall()
         for code,title,asset,body in rows:
-            if not asset or asset.upper().endswith("USD") or asset.upper() in {"USDC","USDT","BUSD","FDUSD","TUSD","USDP","DAI"}:
+            if not asset or asset.upper().endswith("USD") or asset.upper() in {"USDC","USDT","BUSD","FDUSD","TUSD","USDP","DAI","USDE","USD1","USDS","EURI","KGST","RLUSD","BFUSD","USTC","AEUR","EURC","EUR","USDD","PYUSD","USDG","EURT"}:
                 continue
             clean=re.sub(r"\s+"," ",(body or "").replace("\\n"," "))
             tm=re.search(r"(20\d{2}-\d{2}-\d{2})\s+(\d{2}:\d{2})(?::\d{2})?\s*\(UTC\)",clean,re.I)
@@ -1419,7 +1419,7 @@ async def historical_listing_cohort_audit():
                     pass
             asset=(asset or "").strip().upper() or None
             pairs=sorted(set(re.findall(r"\b([A-Z0-9]{2,20})/(USDT|USDC|BTC|BNB|FDUSD|TRY)\b",clean)))
-            stable=bool(asset and (asset.endswith("USD") or asset in {"USDC","USDT","BUSD","FDUSD","TUSD","USDP","DAI"}))
+            stable=bool(asset and (asset.endswith("USD") or asset in {"USDC","USDT","BUSD","FDUSD","TUSD","USDP","DAI","USDE","USD1","USDS","EURI","KGST","RLUSD","BFUSD","USTC","AEUR","EURC","EUR","USDD","PYUSD","USDG","EURT"}))
             title_ok=("will list" in (title or "").lower() and not any(x in (title or "").lower() for x in ("futures","margin","bstocks")))
             has_usdt=bool(asset and (asset,"USDT") in pairs)
             job=job_map.get(code)
@@ -1615,7 +1615,7 @@ async def historical_listing_research_audit():
                 except ValueError:
                     pass
             pair_list=sorted(set(re.findall(r"\b([A-Z0-9]{2,20})/(USDT|USDC|BTC|BNB|FDUSD|TRY)\b",clean)))
-            stable=bool(asset and (asset.upper().endswith("USD") or asset.upper() in {"USDC","USDT","BUSD","FDUSD","TUSD","USDP","DAI"}))
+            stable=bool(asset and (asset.upper().endswith("USD") or asset.upper() in {"USDC","USDT","BUSD","FDUSD","TUSD","USDP","DAI","USDE","USD1","USDS","EURI","KGST","RLUSD","BFUSD","USTC","AEUR","EURC","EUR","USDD","PYUSD","USDG","EURT"}))
             non_listing=any(x in title.lower() for x in ("will list and open trading","will list")) is False
             has_usdt=bool(asset and (asset.upper(),"USDT") in pair_list)
             eligible=bool(asset and start_ms and has_usdt and not stable and not non_listing)
