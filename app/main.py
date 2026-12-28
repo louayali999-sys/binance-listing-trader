@@ -891,6 +891,9 @@ def research_init(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS research_import_state (
       key TEXT PRIMARY KEY, value TEXT NOT NULL
     )""")
+    columns={r[1] for r in conn.execute("PRAGMA table_info(research_announcements)").fetchall()}
+    if "asset_hint" not in columns:
+        conn.execute("ALTER TABLE research_announcements ADD COLUMN asset_hint TEXT")
     conn.execute("INSERT OR IGNORE INTO research_import_state(key,value) VALUES('next_page','1')")
     conn.commit()
 
@@ -975,16 +978,24 @@ async def historical_listing_import_tick(client):
                         body=_flatten_rich_text(detail.get("body","")) if isinstance(detail,dict) else ""
                         pairs=detail.get("pairs") if isinstance(detail,dict) else None
                         # Do not silently equate a new pair with a newly listed asset.
+                        import re
+                        match=re.search(r"\\(([^()]{2,20})\\)",title)
+                        asset_hint=match.group(1).strip() if match else None
+                        if not asset_hint:
+                            after=re.search(r"will list\\s+([A-Z0-9]{2,20})",title,re.I)
+                            asset_hint=after.group(1).upper() if after else None
                         classification="needs_asset_and_time_validation"
-                        if not pairs:
-                            classification="candidate_missing_pair_metadata"
+                        if asset_hint and asset_hint.endswith("USD"):
+                            classification="possible_stablecoin_or_usd_product_exclude_pending"
+                        elif not asset_hint:
+                            classification="needs_manual_asset_identification"
                         conn=db()
                         try:
                             research_init(conn)
                             conn.execute("""INSERT OR IGNORE INTO research_announcements
-                              (article_code,title,release_date_ms,pairs_json,body_text,classification,imported_at,page_no)
-                              VALUES(?,?,?,?,?,?,?,?)""",
-                              (code,title,article.get("releaseDate"),json.dumps(pairs,ensure_ascii=False),body,classification,datetime.now(timezone.utc).isoformat(),page_no))
+                              (article_code,title,release_date_ms,pairs_json,body_text,classification,imported_at,page_no,asset_hint)
+                              VALUES(?,?,?,?,?,?,?,?,?)""",
+                              (code,title,article.get("releaseDate"),json.dumps(pairs,ensure_ascii=False),body,classification,datetime.now(timezone.utc).isoformat(),page_no,asset_hint))
                             conn.commit()
                             saved_now+=1
                         finally: conn.close()
@@ -1018,6 +1029,6 @@ async def historical_listing_research_status():
         research_init(conn)
         total=conn.execute("SELECT COUNT(*) FROM research_announcements").fetchone()[0]
         page=int(conn.execute("SELECT value FROM research_import_state WHERE key='next_page'").fetchone()[0])
-        rows=conn.execute("SELECT title,release_date_ms,classification,page_no FROM research_announcements ORDER BY release_date_ms DESC LIMIT 20").fetchall()
-        return {"status":"ok","source":"Binance official Spot listing announcement CMS","saved_announcements":total,"target":100,"next_archive_page":page,"latest_saved":[{"title":r[0],"release_date_ms":r[1],"classification":r[2],"page":r[3]} for r in rows]}
+        rows=conn.execute("SELECT title,release_date_ms,classification,page_no,asset_hint FROM research_announcements ORDER BY release_date_ms DESC LIMIT 20").fetchall()
+        return {"status":"ok","source":"Binance official Spot listing announcement CMS","saved_announcements":total,"target":100,"next_archive_page":page,"latest_saved":[{"title":r[0],"release_date_ms":r[1],"classification":r[2],"page":r[3],"asset_hint":r[4]} for r in rows]}
     finally: conn.close()
