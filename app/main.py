@@ -1068,7 +1068,7 @@ async def research_candle_import_tick(client):
                 (code,symbol,start_ms,datetime.now(timezone.utc).isoformat()))
         conn.commit()
         jobs=conn.execute("""SELECT article_code,symbol,start_time_ms FROM research_listing_jobs
-                             WHERE status IN ('pending','partial') ORDER BY start_time_ms DESC LIMIT 4""").fetchall()
+                             WHERE status IN ('pending','partial') ORDER BY start_time_ms DESC LIMIT 10""").fetchall()
     finally:
         conn.close()
 
@@ -1255,10 +1255,11 @@ async def historical_listing_research_audit():
             pair_list=sorted(set(re.findall(r"\b([A-Z0-9]{2,20})/(USDT|USDC|BTC|BNB|FDUSD|TRY)\b",clean)))
             stable=bool(asset and (asset.upper().endswith("USD") or asset.upper() in {"USDC","USDT","BUSD","FDUSD","TUSD","USDP","DAI"}))
             non_listing=any(x in title.lower() for x in ("will list and open trading","will list")) is False
-            eligible=bool(asset and start_ms and pair_list and not stable and not non_listing)
+            has_usdt=bool(asset and (asset.upper(),"USDT") in pair_list)
+            eligible=bool(asset and start_ms and has_usdt and not stable and not non_listing)
             audited.append({"title":title,"asset":asset,"start_time_ms":start_ms,
                 "pairs":[a+"/"+b for a,b in pair_list],"eligible":eligible,
-                "reason":"ready_for_klines" if eligible else ("stablecoin_or_usd_product" if stable else ("missing_open_time" if not start_ms else ("missing_spot_pair" if not pair_list else "needs_review"))),
+                "reason":"ready_for_klines" if eligible else ("stablecoin_or_usd_product" if stable else ("missing_open_time" if not start_ms else ("missing_usdt_pair" if not has_usdt else "needs_review"))),
                 "release_date_ms":released,"page":page_no})
         ready=[x for x in audited if x["eligible"]]
         return {"status":"ok","announcement_count":len(audited),"eligible_with_time_and_pair":len(ready),
