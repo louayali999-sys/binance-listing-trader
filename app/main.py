@@ -1349,13 +1349,17 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
 @app.get("/research/listings/first10-study")
 async def historical_first10_study(minute: int = 0):
     import math, statistics
+    cohort=await historical_listing_cohort_audit()
+    eligible_codes={r["article_code"] for r in cohort.get("records",[]) if r.get("eligible_first10")}
     conn=db()
     try:
         jobs=conn.execute("""SELECT article_code,symbol,start_time_ms
                              FROM research_listing_jobs WHERE status='complete'
                              ORDER BY start_time_ms DESC""").fetchall()
-        rows_out=[]; excluded={"missing_or_incomplete":0,"bad_timestamps":0,"bad_ohlc":0}
+        rows_out=[]; excluded={"not_in_verified_cohort":max(0,len(jobs)-len(eligible_codes)),"missing_or_incomplete":0,"bad_timestamps":0,"bad_ohlc":0}
         for code,symbol,start_ms in jobs:
+            if code not in eligible_codes:
+                continue
             bars=conn.execute("""SELECT open_time,open,high,low,close
                                  FROM research_market_candles WHERE article_code=?
                                  ORDER BY open_time LIMIT 10""",(code,)).fetchall()
