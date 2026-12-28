@@ -1372,6 +1372,17 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
                 "base_quantity":sum(float(x["q"]) for x in at_or_above),"quote_notional_usdt":quote,
                 "buyer_taker_quote_usdt":buyer_taker_quote,"seller_taker_quote_usdt":seller_taker_quote,
                 "coverage_of_100":quote/100,"coverage_of_500":quote/500,"coverage_of_1000":quote/1000}
+    realistic_target_turnover={}
+    if opening_vwap_1s and opening_vwap_1s>0:
+        for multiple in (2,3,4,5,10,20):
+            target=opening_vwap_1s*multiple
+            at_or_above=[x for x in data if float(x["p"])>=target]
+            quote=sum(float(x["p"])*float(x["q"]) for x in at_or_above)
+            realistic_target_turnover[str(multiple)+"x"]={"target_price":target,
+                "aggregate_trade_count":len(at_or_above),
+                "quote_notional_usdt":quote,
+                "buyer_taker_quote_usdt":sum(float(x["p"])*float(x["q"]) for x in at_or_above if not x.get("m",False)),
+                "seller_taker_quote_usdt":sum(float(x["p"])*float(x["q"]) for x in at_or_above if x.get("m",False))}
     return {"status":"ok","symbol":symbol,"window_minutes":minutes,"first_candle_open":first_open,
         "start_ms":start_ms,"end_ms":end_ms,"aggregate_trades_returned":len(data),
         "first_executed_trade":{"timestamp_ms":first_ts,"price":float(first_trade["p"]),
@@ -1380,7 +1391,8 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
         "realistic_entry_metrics":realistic_entry_metrics,
         "peak_price_in_window":peak,
         "peak_gain_from_first_candle_open_pct":(peak/first_open-1)*100 if first_open else None,
-        "target_turnover_at_or_above_price":target_turnover,"pages_fetched":pages,"official_daily_archive_used":archive_used,
+        "target_turnover_at_or_above_price":target_turnover,
+        "realistic_entry_target_turnover":realistic_target_turnover,"pages_fetched":pages,"official_daily_archive_used":archive_used,
         "archive_scan_complete":archive_used,
         "last_trade_timestamp_ms":max(int(x["T"]) for x in data),
         "trade_price_high":peak,"peak_trade_count":len(peak_trades),
@@ -1419,7 +1431,7 @@ async def historical_listing_execution_feasibility(limit: int = 20, minutes: int
         for multiple in ("4x","5x","10x","20x"):
             summary[str(size)][multiple]=sum(
                 1 for item in audited
-                if item.get("trade_audit",{}).get("target_turnover_at_or_above_price",{}).get(multiple,{}).get("seller_taker_quote_usdt",0)>=size)
+                if item.get("trade_audit",{}).get("realistic_entry_target_turnover",{}).get(multiple,{}).get("seller_taker_quote_usdt",0)>=size)
     realistic={}
     for threshold in (100,200,300,400,900,1900):
         realistic[str(threshold)]=sum(
@@ -1446,7 +1458,7 @@ async def historical_listing_execution_report(limit: int = 20, minutes: int = 10
     rows=[]
     for item in data.get("results",[]):
         audit=item.get("trade_audit",{})
-        turnover=audit.get("target_turnover_at_or_above_price",{})
+        turnover=audit.get("realistic_entry_target_turnover",{})
         vals=[]
         for target in ("4x","5x","10x","20x"):
             amount=turnover.get(target,{}).get("seller_taker_quote_usdt")
