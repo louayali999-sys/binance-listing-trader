@@ -259,7 +259,7 @@ th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06
  <section class="card"><div class="kicker">Latest candle (UTC)</div><div class="value" id="latestCandle" style="font-size:18px">—</div><div class="hint">Most recent stored candle</div></section>
 </div>
 <section class="card section"><h2>Paper trading · Virtual USDT</h2><div id="paperSummary" class="hint">Loading…</div><div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Status</th><th>Entry</th><th>Exit</th><th>Net P&amp;L</th></tr></thead><tbody id="paperRows"></tbody></table></div></section>
-<section class="card section"><div class="section-head"><h2>New listing research · First 24 hours</h2><span class="pill">Historical study · Paper only</span></div><div id="researchSummary" class="hint">Loading historical research…</div><div class="hint">Results are ordered by official listing start time, newest first. Only verified full 24-hour datasets are displayed.</div><div class="table-wrap"><table id="researchTable"><thead><tr><th>Symbol</th><th>Peak gain %</th><th>Peak minute</th><th>Peak-to-trough %</th><th>24h return %</th><th>Peak to 24h close %</th><th>5m return %</th><th>15m return %</th><th>30m return %</th><th>1h return %</th><th>4h return %</th><th>24h quote volume</th><th>24h trades</th></tr></thead><tbody id="researchRows"><tr><td colspan="13" class="empty">Collecting historical candles…</td></tr></tbody></table></div><div class="hint">Metrics are descriptive, not a live signal. Results remain preliminary until the historical sample is sufficiently large and out-of-sample tests are complete.</div></section>
+<section class="card section"><div class="section-head"><h2>New listing research · First 24 hours</h2><span class="pill">Historical study · Paper only</span></div><div id="researchSummary" class="hint">Loading historical research…</div><div class="hint">Results are ordered by official listing start time, newest first. Only verified full 24-hour datasets are displayed.</div><div class="table-wrap"><table id="researchTable"><thead><tr><th>Symbol</th><th>Theoretical peak %</th><th>Peak minute</th><th>Peak close %</th><th>Sustained 1m %</th><th>Sustained 3m %</th><th>Sustained 5m %</th><th>Peak-to-trough %</th><th>24h return %</th><th>Peak to 24h close %</th><th>5m return %</th><th>15m return %</th><th>30m return %</th><th>1h return %</th><th>4h return %</th><th>24h quote volume</th><th>24h trades</th></tr></thead><tbody id="researchRows"><tr><td colspan="13" class="empty">Collecting historical candles…</td></tr></tbody></table></div><div class="hint">Theoretical peak uses the highest intraminute price in OHLC candles. Sustained gain uses consecutive minute closes, not executable fills. Executable gain requires historical trade/order-book data and is not inferred from candles. Metrics are descriptive, not a live signal.</div></section>
 <div class="notice">Paper simulation only. This dashboard does not place real trades and does not connect to your Binance account. “First observed” is when this monitor detected a market, not necessarily Binance’s official announcement time.</div>
 <section class="card section"><div class="section-head"><h2>Newly observed markets</h2><span class="pill">Latest 20 events</span></div><div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Base asset</th><th>First observed (UTC)</th></tr></thead><tbody id="events"><tr><td colspan="3" class="empty">Loading…</td></tr></tbody></table></div></section>
 <section class="card section"><div class="section-head"><h2>Tracked markets</h2><div class="tools"><input id="search" type="search" placeholder="Search symbol or asset…"><span class="pill" id="shown">0 shown</span></div></div><div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Base asset</th><th>Quote</th><th>Status</th><th>First observed (UTC)</th><th>Last seen (UTC)</th></tr></thead><tbody id="markets"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody></table></div></section>
@@ -272,7 +272,7 @@ function fmtPct(x){return x==null?"—":(x>=0?"+":"")+Number(x).toFixed(2)+"%"}
 function esc(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 function renderMarkets(){const q=document.getElementById("search").value.trim().toLowerCase();const rows=allMarkets.filter(x=>(x.symbol+" "+x.base_asset+" "+x.quote_asset).toLowerCase().includes(q));document.getElementById("shown").textContent=rows.length+" shown";document.getElementById("markets").innerHTML=rows.length?rows.map(x=>"<tr><td class='mono'><b>"+esc(x.symbol)+"</b></td><td>"+esc(x.base_asset)+"</td><td>"+esc(x.quote_asset)+"</td><td class='status'>"+esc(x.status)+"</td><td class='mono'>"+fmt(x.first_seen)+"</td><td class='mono'>"+fmt(x.last_seen)+"</td></tr>").join(""):"<tr><td colspan='6' class='empty'>No matching markets</td></tr>"}
 async function refresh(){try{const [h,s]=await Promise.all([fetch("/health",{cache:"no-store"}),fetch("/symbols?limit=500",{cache:"no-store"})]);if(!h.ok||!s.ok)throw new Error("API unavailable");const health=await h.json(),data=await s.json();document.getElementById("systemStatus").textContent="Monitor online";document.getElementById("tracked").textContent=health.tracked_symbols.toLocaleString();document.getElementById("lastScan").textContent=fmt(health.last_successful_scan);document.getElementById("interval").textContent=health.poll_seconds+" sec";document.getElementById("eventCount").textContent=(health.newly_observed_total??0).toLocaleString();document.getElementById("candleCount").textContent=(health.stored_candles??0).toLocaleString();document.getElementById("marketsWithCandles").textContent=(health.markets_with_candles??0).toLocaleString();document.getElementById("latestCandle").textContent=health.latest_candle_open_time?fmt(new Date(health.latest_candle_open_time).toISOString()):"—";allMarkets=data.symbols||[];renderMarkets();const ev=health.recent_new_symbols||[];document.getElementById("events").innerHTML=ev.length?ev.map(x=>"<tr><td class='mono'><b>"+esc(x.symbol)+"</b></td><td>"+esc(x.base_asset)+"</td><td class='mono'>"+fmt(x.first_seen)+"</td></tr>").join(""):"<tr><td colspan='3' class='empty'>No newly observed markets yet. The monitor is building its baseline and watching for additions.</td></tr>"}catch(e){document.getElementById("systemStatus").textContent="Connection issue";}}
-document.getElementById("search").addEventListener("input",renderMarkets);function renderResearchRows(){const rows=researchResults;const pct=k=>fmtPct(k);const num=(v,d=0)=>v==null?"—":Number(v).toLocaleString(undefined,{maximumFractionDigits:d});document.getElementById("researchRows").innerHTML=rows.length?rows.map(x=>"<tr><td class='mono'><b>"+esc(x.symbol)+"</b></td><td class='mono'>"+pct(x.peak_gain_pct)+"</td><td class='mono'>"+num(x.minutes_to_peak)+"</td><td class='mono'>"+pct(x.peak_to_trough_pct)+"</td><td class='mono'>"+pct(x.return_24h_pct)+"</td><td class='mono'>"+pct(x.peak_to_24h_close_pct)+"</td><td class='mono'>"+pct(x.return_5m_pct)+"</td><td class='mono'>"+pct(x.return_15m_pct)+"</td><td class='mono'>"+pct(x.return_30m_pct)+"</td><td class='mono'>"+pct(x.return_1h_pct)+"</td><td class='mono'>"+pct(x.return_4h_pct)+"</td><td class='mono'>"+num(x.quote_volume_24h,2)+"</td><td class='mono'>"+num(x.trades_24h)+"</td></tr>").join(""):"<tr><td colspan='13' class='empty'>Waiting for verified complete 24-hour datasets</td></tr>"} async function paperRefresh(){try{const p=await (await fetch("/paper")).json();document.getElementById("paperSummary").textContent="Cash: $"+p.cash.toFixed(2)+" | Equity: $"+p.equity.toFixed(2)+" | Realized: $"+p.pnl.toFixed(2)+" | Unrealized: $"+p.unrealized_pnl.toFixed(2)+" | Max drawdown: "+p.max_drawdown_pct.toFixed(2)+"% | Closed: "+p.closed+" | Win rate: "+p.win_rate.toFixed(1)+"%";document.getElementById("paperRows").innerHTML=p.trades.map(t=>"<tr><td>"+esc(t.symbol)+"</td><td>"+esc(t.status)+"</td><td>"+t.entry.toFixed(6)+"</td><td>"+(t.exit??0).toFixed(6)+"</td><td>"+(t.pnl??0).toFixed(2)+"</td></tr>").join("")||"<tr><td colspan='5'>Waiting for signals</td></tr>";}catch(e){document.getElementById("paperSummary").textContent="Paper data unavailable";}}async function researchRefresh(){try{const [s,m]=await Promise.all([fetch("/research/listings/candle-status",{cache:"no-store"}),fetch("/research/listings/metrics",{cache:"no-store"})]);if(!s.ok||!m.ok)throw new Error("Research API unavailable");const st=await s.json(),mt=await m.json();const done=(st.jobs_by_status||[]).find(x=>x.status==="complete")?.jobs||0;const pending=(st.jobs_by_status||[]).find(x=>x.status==="pending")?.jobs||0;const unavailable=(st.jobs_by_status||[]).find(x=>x.status==="unavailable")?.jobs||0;document.getElementById("researchSummary").textContent="Completed first-day datasets: "+done+" | Pending: "+pending+" | Unavailable: "+unavailable+" | Stored 1m candles: "+(st.total_candles||0).toLocaleString()+" | Median peak gain: "+fmtPct(mt.median_peak_gain_pct)+" | Median time-to-peak: "+(mt.median_minutes_to_peak==null?"—":Math.round(mt.median_minutes_to_peak)+" min")+" | Median peak-to-trough: "+fmtPct(mt.median_peak_to_trough_pct)+" | Current metric sample: "+mt.sample_size+" listings"+(mt.sample_size<30?" · preliminary sample — not a strategy conclusion":"");researchResults=mt.results||[];renderResearchRows()}catch(e){document.getElementById("researchSummary").textContent="Historical research data is temporarily unavailable";}}refresh();paperRefresh();researchRefresh();setInterval(refresh,30000);setInterval(paperRefresh,30000);setInterval(researchRefresh,30000);
+document.getElementById("search").addEventListener("input",renderMarkets);function renderResearchRows(){const rows=researchResults;const pct=k=>fmtPct(k);const num=(v,d=0)=>v==null?"—":Number(v).toLocaleString(undefined,{maximumFractionDigits:d});document.getElementById("researchRows").innerHTML=rows.length?rows.map(x=>"<tr><td class='mono'><b>"+esc(x.symbol)+"</b></td><td class='mono'>"+pct(x.peak_gain_pct)+"</td><td class='mono'>"+num(x.minutes_to_peak)+"</td><td class='mono'>"+pct(x.peak_close_gain_pct)+"</td><td class='mono'>"+pct(x.sustained_1m_gain_pct)+"</td><td class='mono'>"+pct(x.sustained_3m_gain_pct)+"</td><td class='mono'>"+pct(x.sustained_5m_gain_pct)+"</td><td class='mono'>"+pct(x.peak_to_trough_pct)+"</td><td class='mono'>"+pct(x.return_24h_pct)+"</td><td class='mono'>"+pct(x.peak_to_24h_close_pct)+"</td><td class='mono'>"+pct(x.return_5m_pct)+"</td><td class='mono'>"+pct(x.return_15m_pct)+"</td><td class='mono'>"+pct(x.return_30m_pct)+"</td><td class='mono'>"+pct(x.return_1h_pct)+"</td><td class='mono'>"+pct(x.return_4h_pct)+"</td><td class='mono'>"+num(x.quote_volume_24h,2)+"</td><td class='mono'>"+num(x.trades_24h)+"</td></tr>").join(""):"<tr><td colspan='17' class='empty'>Waiting for verified complete 24-hour datasets</td></tr>"} async function paperRefresh(){try{const p=await (await fetch("/paper")).json();document.getElementById("paperSummary").textContent="Cash: $"+p.cash.toFixed(2)+" | Equity: $"+p.equity.toFixed(2)+" | Realized: $"+p.pnl.toFixed(2)+" | Unrealized: $"+p.unrealized_pnl.toFixed(2)+" | Max drawdown: "+p.max_drawdown_pct.toFixed(2)+"% | Closed: "+p.closed+" | Win rate: "+p.win_rate.toFixed(1)+"%";document.getElementById("paperRows").innerHTML=p.trades.map(t=>"<tr><td>"+esc(t.symbol)+"</td><td>"+esc(t.status)+"</td><td>"+t.entry.toFixed(6)+"</td><td>"+(t.exit??0).toFixed(6)+"</td><td>"+(t.pnl??0).toFixed(2)+"</td></tr>").join("")||"<tr><td colspan='5'>Waiting for signals</td></tr>";}catch(e){document.getElementById("paperSummary").textContent="Paper data unavailable";}}async function researchRefresh(){try{const [s,m]=await Promise.all([fetch("/research/listings/candle-status",{cache:"no-store"}),fetch("/research/listings/metrics",{cache:"no-store"})]);if(!s.ok||!m.ok)throw new Error("Research API unavailable");const st=await s.json(),mt=await m.json();const done=(st.jobs_by_status||[]).find(x=>x.status==="complete")?.jobs||0;const pending=(st.jobs_by_status||[]).find(x=>x.status==="pending")?.jobs||0;const unavailable=(st.jobs_by_status||[]).find(x=>x.status==="unavailable")?.jobs||0;document.getElementById("researchSummary").textContent="Completed first-day datasets: "+done+" | Pending: "+pending+" | Unavailable: "+unavailable+" | Stored 1m candles: "+(st.total_candles||0).toLocaleString()+" | Median peak gain: "+fmtPct(mt.median_peak_gain_pct)+" | Median time-to-peak: "+(mt.median_minutes_to_peak==null?"—":Math.round(mt.median_minutes_to_peak)+" min")+" | Median peak-to-trough: "+fmtPct(mt.median_peak_to_trough_pct)+" | Current metric sample: "+mt.sample_size+" listings"+(mt.sample_size<30?" · preliminary sample — not a strategy conclusion":"");researchResults=mt.results||[];renderResearchRows()}catch(e){document.getElementById("researchSummary").textContent="Historical research data is temporarily unavailable";}}refresh();paperRefresh();researchRefresh();setInterval(refresh,30000);setInterval(paperRefresh,30000);setInterval(researchRefresh,30000);
 </script></body></html>"""
 
 
@@ -1150,17 +1150,15 @@ async def research_candle_import_tick(client):
 
 @app.get("/research/listings/metrics")
 async def historical_listing_metrics():
-    import statistics
+    import statistics, math
     conn=db()
     try:
-        # A valid first-day sample must contain all 1,440 consecutive minute candles,
-        # beginning exactly at the official listing-open timestamp.
         jobs=conn.execute("""SELECT article_code,symbol,start_time_ms,candle_count
                              FROM research_listing_jobs WHERE status IN ('complete','partial')
                              ORDER BY start_time_ms DESC""").fetchall()
         results=[]
         quality={"jobs_checked":len(jobs),"valid_full_24h":0,"excluded_incomplete":0,
-                 "excluded_timestamp_gaps":0}
+                 "excluded_timestamp_gaps":0,"invalid_ohlc":0}
         for code,symbol,start_ms,count in jobs:
             rows=conn.execute("""SELECT open_time,open,high,low,close,volume,quote_volume,trade_count
                                  FROM research_market_candles WHERE article_code=? ORDER BY open_time""",(code,)).fetchall()
@@ -1168,54 +1166,59 @@ async def historical_listing_metrics():
                 quality["excluded_incomplete"]+=1
                 continue
             times=[int(x[0]) for x in rows]
-            if times[0]!=int(start_ms) or times[-1]!=int(start_ms)+1439*60000 or any(
-                times[i]-times[i-1]!=60000 for i in range(1,len(times))
-            ):
+            if times[0]!=int(start_ms) or times[-1]!=int(start_ms)+1439*60000 or any(times[i]-times[i-1]!=60000 for i in range(1,1440)):
                 quality["excluded_timestamp_gaps"]+=1
                 continue
-            opens=[float(x[1]) for x in rows]
-            highs=[float(x[2]) for x in rows]
-            lows=[float(x[3]) for x in rows]
-            closes=[float(x[4]) for x in rows]
-            if any(not all(__import__("math").isfinite(v) and v>0 for v in vals)
-                   for vals in (opens,highs,lows,closes)):
-                quality["excluded_incomplete"]+=1
+            opens=[float(x[1]) for x in rows]; highs=[float(x[2]) for x in rows]
+            lows=[float(x[3]) for x in rows]; closes=[float(x[4]) for x in rows]
+            volumes=[float(x[5]) for x in rows]; quote_volumes=[float(x[6]) for x in rows]
+            trade_counts=[int(x[7]) for x in rows]
+            if any(not math.isfinite(v) or v<=0 for arr in (opens,highs,lows,closes) for v in arr):
+                quality["invalid_ohlc"]+=1
                 continue
-            if any(highs[i]<max(opens[i],closes[i],lows[i]) or lows[i]>min(opens[i],closes[i],highs[i])
-                   for i in range(1440)):
-                quality["excluded_incomplete"]+=1
+            if any(highs[i]<max(opens[i],closes[i],lows[i]) or lows[i]>min(opens[i],closes[i],highs[i]) for i in range(1440)):
+                quality["invalid_ohlc"]+=1
+                continue
+            if any(not math.isfinite(v) or v<0 for arr in (volumes,quote_volumes) for v in arr) or any(v<0 for v in trade_counts):
+                quality["invalid_ohlc"]+=1
                 continue
             first=opens[0]
             peak_i=max(range(1440),key=lambda i:highs[i])
             peak=highs[peak_i]
-            # Intraminute order is unknowable; measure drawdown only from candles
-            # strictly after the candle containing the peak.
-            later_lows=lows[peak_i+1:]
-            trough=min(later_lows) if later_lows else None
-            def ret_at(minutes):
-                return (closes[minutes-1]/first-1)*100
-            quote_volume=sum(float(x[6]) for x in rows)
-            trades=sum(int(x[7]) for x in rows)
-            if not __import__("math").isfinite(quote_volume) or quote_volume<0 or trades<0:
-                quality["excluded_incomplete"]+=1
-                continue
+            trough=min(lows[peak_i+1:]) if peak_i<1439 else None
+            def sustained_gain(window):
+                best=min(closes[:window])
+                for i in range(1,1440-window+1):
+                    candidate=min(closes[i:i+window])
+                    if candidate>best: best=candidate
+                return (best/first-1)*100
+            peak_close=max(closes)
+            quote_volume=sum(quote_volumes); trades=sum(trade_counts)
+            def ret_at(minutes): return (closes[minutes-1]/first-1)*100
             results.append({"symbol":symbol,"listing_start_ms":int(start_ms),"candles":1440,
                 "first_open":first,"peak_high":peak,"peak_gain_pct":(peak/first-1)*100,
-                # 1 means the high occurred in the first one-minute candle; zero was ambiguous.
-                "minutes_to_peak":peak_i+1,
+                "minutes_to_peak":peak_i+1,"peak_close_gain_pct":(peak_close/first-1)*100,
+                "sustained_1m_gain_pct":sustained_gain(1),
+                "sustained_3m_gain_pct":sustained_gain(3),
+                "sustained_5m_gain_pct":sustained_gain(5),
                 "lowest_low_after_peak":trough,
                 "peak_to_trough_pct":(trough/peak-1)*100 if trough is not None else None,
                 "peak_to_24h_close_pct":(closes[-1]/peak-1)*100,
+                "first_minute_close_return_pct":(closes[0]/first-1)*100,
                 "return_5m_pct":ret_at(5),"return_15m_pct":ret_at(15),
                 "return_30m_pct":ret_at(30),"return_1h_pct":ret_at(60),
                 "return_4h_pct":ret_at(240),"return_24h_pct":(closes[-1]/first-1)*100,
-                "quote_volume_24h":quote_volume,"trades_24h":trades})
+                "quote_volume_24h":quote_volume,"trades_24h":trades,
+                "executable_gain_status":"requires_trade_level_data"})
         quality["valid_full_24h"]=len(results)
         def med(key):
             vals=[x[key] for x in results if x.get(key) is not None]
             return statistics.median(vals) if vals else None
         return {"status":"ok","sample_size":len(results),"quality":quality,
             "median_peak_gain_pct":med("peak_gain_pct"),
+            "median_sustained_1m_gain_pct":med("sustained_1m_gain_pct"),
+            "median_sustained_3m_gain_pct":med("sustained_3m_gain_pct"),
+            "median_sustained_5m_gain_pct":med("sustained_5m_gain_pct"),
             "median_minutes_to_peak":med("minutes_to_peak"),
             "median_peak_to_trough_pct":med("peak_to_trough_pct"),
             "median_peak_to_24h_close_pct":med("peak_to_24h_close_pct"),
