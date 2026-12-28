@@ -1349,6 +1349,15 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
     near_qty=sum(float(x["q"]) for x in near)
     near_quote=sum(float(x["p"])*float(x["q"]) for x in near)
     notionals=[float(x["p"])*float(x["q"]) for x in data]
+    peak_close=max((float(x["p"]) for x in data),default=0)
+    opening_vwap_1s=opening_activity.get("1s",{}).get("vwap")
+    opening_vwap_5s=opening_activity.get("5s",{}).get("vwap")
+    realistic_entry_metrics={}
+    for label,entry in (("first_1s_vwap",opening_vwap_1s),("first_5s_vwap",opening_vwap_5s)):
+        if entry and entry>0:
+            realistic_entry_metrics[label]={"entry_price_proxy":entry,
+                "peak_gain_pct":(peak/entry-1)*100,
+                "last_trade_gain_pct":(float(data[-1]["p"])/entry-1)*100}
     target_turnover={}
     if first_open and first_open>0:
         for multiple in (2,4,5,10,20):
@@ -1363,6 +1372,9 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
         "first_executed_trade":{"timestamp_ms":first_ts,"price":float(first_trade["p"]),
             "quantity":float(first_trade["q"]),"quote_notional_usdt":float(first_trade["p"])*float(first_trade["q"])},
         "opening_activity_from_first_print":opening_activity,
+        "realistic_entry_metrics":realistic_entry_metrics,
+        "peak_price_in_window":peak,
+        "peak_gain_from_first_candle_open_pct":(peak/first_open-1)*100 if first_open else None,
         "target_turnover_at_or_above_price":target_turnover,"pages_fetched":pages,"official_daily_archive_used":archive_used,
         "archive_scan_complete":archive_used,
         "last_trade_timestamp_ms":max(int(x["T"]) for x in data),
