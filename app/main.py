@@ -1027,6 +1027,27 @@ async def historical_listing_import_tick(client):
     finally: conn.close()
 
 
+@app.get("/research/listings/inspect")
+async def historical_listing_research_inspect(limit: int = 20):
+    limit = min(max(limit, 1), 50)
+    conn = db()
+    try:
+        research_init(conn)
+        rows = conn.execute(
+            """SELECT title, release_date_ms, classification, page_no, asset_hint,
+                      substr(COALESCE(body_text,''),1,1800), pairs_json
+               FROM research_announcements ORDER BY release_date_ms DESC LIMIT ?""",
+            (limit,)
+        ).fetchall()
+        return {"status":"ok","count":len(rows),"items":[
+            {"title":r[0],"release_date_ms":r[1],"classification":r[2],
+             "page":r[3],"asset_hint":r[4],"body_preview":r[5],"pairs":r[6]}
+            for r in rows
+        ]}
+    finally:
+        conn.close()
+
+
 @app.get("/research/listings/status")
 async def historical_listing_research_status():
     conn=db()
