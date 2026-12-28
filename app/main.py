@@ -1980,3 +1980,32 @@ async def listing_depth_report():
     <p class="muted">لتحليل عملة: أضف الرمز إلى الرابط <code>/research/listings/depth-simulation?symbol=ABCUSDT</code> مع استبدال ABCUSDT بالرمز المطلوب. <a href="/">الداشبورد</a></p>
     </main></body></html>"""
     return HTMLResponse(html)
+
+
+@app.get("/research/listings/depth-status-report", response_class=HTMLResponse)
+async def listing_depth_status_report():
+    data=await listing_depth_status()
+    rows=[]
+    for x in data.get("captures",[]):
+        detected=datetime.fromtimestamp(x["detected_at_ms"]/1000,timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if x.get("detected_at_ms") else "—"
+        started=datetime.fromtimestamp(x["started_at_ms"]/1000,timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if x.get("started_at_ms") else "—"
+        finished=datetime.fromtimestamp(x["finished_at_ms"]/1000,timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if x.get("finished_at_ms") else "لم ينتهِ بعد"
+        status={"running":"جارٍ التسجيل","complete":"اكتمل التسجيل"}.get(x.get("capture_status"),x.get("capture_status","غير معروف"))
+        err=x.get("last_error") or "لا يوجد"
+        rows.append("<tr><td>{}</td><td>{}</td><td>{:,}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+            x["symbol"],status,x.get("samples_recorded",0),detected,started,finished,err))
+    table="".join(rows) or "<tr><td colspan='7'>لم يكتشف النظام عملة جديدة منذ تفعيل هذه الميزة. سيظهر أول تسجيل هنا تلقائياً عند اكتشاف إدراج جديد.</td></tr>"
+    html="""<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>حالة تسجيل دفتر الأوامر</title><style>
+    body{margin:0;padding:20px;background:#10151f;color:#edf2f7;font-family:Arial,sans-serif;line-height:1.8}
+    main{max-width:1200px;margin:auto}h1{font-size:26px}.intro,.note{background:#1b2635;border:1px solid #344154;border-radius:12px;padding:15px;margin:14px 0}
+    .note{border-color:#765b2c;background:#30291e}table{border-collapse:collapse;width:100%;min-width:900px;background:#1b2635}
+    .scroll{overflow-x:auto;border-radius:10px}th,td{padding:12px;border-bottom:1px solid #344154;text-align:right;white-space:nowrap}
+    th{background:#26364b}a{color:#8dc5ff}.muted{color:#b7c4d4;font-size:13px}
+    </style></head><body><main><h1>حالة تسجيل دفتر أوامر العملات الجديدة</h1>
+    <div class="intro"><b>ماذا يفعل النظام؟</b><br>عندما يكتشف عملة جديدة على Binance Spot مقابل USDT، يحاول تسجيل عروض الشراء والبيع لمدة 10 دقائق، بلقطات تقريباً كل ثانية، مع حفظ أفضل 100 مستوى من كل جهة.</div>
+    <div class="note"><b>ملاحظة مهمة:</b> يبدأ التسجيل عند اكتشاف النظام للعملة، وليس بالضرورة عند لحظة أول صفقة رسمية. لذلك لا نعتبره حتى الآن تسجيلاً مضموناً لأول 10 دقائق منذ الإدراج.</div>
+    <div class="scroll"><table><thead><tr><th>العملة</th><th>حالة التسجيل</th><th>عدد اللقطات</th><th>وقت الاكتشاف</th><th>وقت بدء التسجيل</th><th>وقت الانتهاء</th><th>آخر خطأ</th></tr></thead><tbody>"""+table+"""</tbody></table></div>
+    <p class="muted">تُحدّث هذه الصفحة عند إعادة فتحها. <a href="/research/listings/depth-report">صفحة الشرح والمراقبة</a> · <a href="/">الداشبورد الرئيسي</a></p>
+    </main></body></html>"""
+    return HTMLResponse(html)
