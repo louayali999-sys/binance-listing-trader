@@ -10,6 +10,7 @@ from pathlib import Path
 import httpx
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
+from app.market_scanner import router as market_scanner_router, market_scanner_tick
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("listing-monitor")
@@ -197,8 +198,7 @@ async def collect_recent_listing_candles(client: httpx.AsyncClient):
                     if next_start <= start_ms or len(rows) < 1000:
                         break
                     start_ms = next_start
-                except httpx.HTTPStatusError as exc:
-                    log.warning("Kline request for %s returned HTTP %s", symbol, exc.response.status_code)
+                except httpx.HTTPStatusError as exc:                    log.warning("Kline request for %s returned HTTP %s", symbol, exc.response.status_code)
                     break
                 except (httpx.HTTPError, ValueError, TypeError, IndexError):
                     log.exception("Could not collect one-minute candles for %s", symbol)
@@ -277,6 +277,7 @@ async def monitor():
                 await historical_listing_import_tick(client)
                 await research_candle_import_tick(client)
                 paper_tick()
+                await market_scanner_tick()
             except Exception:
                 log.exception("Monitoring cycle failed; will retry")
             await asyncio.sleep(POLL_SECONDS)
@@ -293,7 +294,8 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Binance Listing Monitor", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="Binance Listing Monitor", version="0.4.0", lifespan=lifespan)
+app.include_router(market_scanner_router)
 
 
 DASHBOARD_HTML = """<!doctype html>
@@ -397,8 +399,7 @@ async def list_events(limit: int = 100):
             """SELECT e.symbol, e.base_asset, e.quote_asset, e.first_seen,
                       COUNT(c.open_time), MAX(c.open_time)
                FROM listing_events e LEFT JOIN market_candles c ON c.symbol=e.symbol
-               GROUP BY e.id ORDER BY e.id DESC LIMIT ?""", (limit,)
-        ).fetchall()
+               GROUP BY e.id ORDER BY e.id DESC LIMIT ?""", (limit,)        ).fetchall()
     finally:
         conn.close()
     return {"count": len(rows), "events": [
@@ -598,7 +599,6 @@ async def diagnose_candle_pagination():
             cleanup_ok = remaining == 0
         finally:
             reopened.close()
-
         two_pages = len(page_summaries) >= 2 and page_summaries[0]["received"] == 1000
         success = two_pages and saved_total > 1000 and read_total == before and strictly_increasing and cleanup_ok
         return {
@@ -797,8 +797,7 @@ def paper_tick(test_conn=None):
             if latest is None: continue
             if last is None:
                 c.execute("INSERT INTO paper_cursor VALUES (?,?)",(sym,latest))
-                continue
-            rows=c.execute("SELECT open_time,open,high,low,close,volume FROM market_candles WHERE symbol=? AND open_time>? AND close_time<? ORDER BY open_time",(sym,last[0],now)).fetchall()
+                continue            rows=c.execute("SELECT open_time,open,high,low,close,volume FROM market_candles WHERE symbol=? AND open_time>? AND close_time<? ORDER BY open_time",(sym,last[0],now)).fetchall()
             for t,o,h,l,cl,v in rows:
                 pos=c.execute("SELECT id,entry,qty FROM paper_trades WHERE symbol=? AND status='OPEN' LIMIT 1",(sym,)).fetchone()
                 if pos:
@@ -997,8 +996,7 @@ def _flatten_rich_text(value):
         elif isinstance(x,list):
             for item in x: walk(item)
     try:
-        walk(json.loads(value) if isinstance(value,str) and value.lstrip().startswith(('{','[')) else value)
-    except Exception:
+        walk(json.loads(value) if isinstance(value,str) and value.lstrip().startswith(('{','[')) else value)    except Exception:
         if isinstance(value,str): parts.append(value)
     # preserve order while removing adjacent duplicates
     out=[]
@@ -1197,8 +1195,7 @@ async def research_candle_import_tick(client):
                 reason=None if count else "Binance returned no historical 1m candles for this symbol/window"
                 conn.execute("""UPDATE research_listing_jobs SET status=?,candle_count=?,error=?,updated_at=?
                                 WHERE article_code=?""",
-                             (status,count,reason,datetime.now(timezone.utc).isoformat(),code))
-                conn.commit()
+                             (status,count,reason,datetime.now(timezone.utc).isoformat(),code))                conn.commit()
             finally:
                 conn.close()
             log.info("Historical listing candles %s: %s rows=%s",symbol,status,count)
@@ -1397,8 +1394,7 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
                             for row in reader:
                                 if len(row)<8 or not row[0].isdigit():
                                     continue
-                                ts=int(row[5])
-                                if ts>100_000_000_000_000:
+                                ts=int(row[5])                                if ts>100_000_000_000_000:
                                     ts//=1000
                                 if start_ms<=ts<end_ms:
                                     data.append({"a":int(row[0]),"p":row[1],"q":row[2],"T":ts,"m":row[6].strip().lower()=="true"})
@@ -1597,8 +1593,7 @@ async def historical_first10_study(minute: int = 0):
             vals=[[float(x[j]) for x in bars] for j in range(1,5)]
             opens,highs,lows,closes=vals
             if any(not math.isfinite(v) or v<=0 for arr in vals for v in arr) or any(highs[i]<max(opens[i],lows[i],closes[i]) or lows[i]>min(opens[i],highs[i],closes[i]) for i in range(10)):
-                excluded["bad_ohlc"]+=1; continue
-            base=opens[0]
+                excluded["bad_ohlc"]+=1; continue            base=opens[0]
             horizons={}
             for m in range(1,11):
                 peak=max(highs[:m]); peak_close=max(closes[:m])
@@ -1799,7 +1794,6 @@ async def historical_listing_candle_status():
     finally:
         conn.close()
 
-
 @app.get("/research/listings/inspect")
 async def historical_listing_research_inspect(limit: int = 20):
     limit = min(max(limit, 1), 50)
@@ -1997,8 +1991,7 @@ async def listing_depth_status_report():
     table="".join(rows) or "<tr><td colspan='7'>لم يكتشف النظام عملة جديدة منذ تفعيل هذه الميزة. سيظهر أول تسجيل هنا تلقائياً عند اكتشاف إدراج جديد.</td></tr>"
     html="""<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <title>حالة تسجيل دفتر الأوامر</title><style>
-    body{margin:0;padding:20px;background:#10151f;color:#edf2f7;font-family:Arial,sans-serif;line-height:1.8}
-    main{max-width:1200px;margin:auto}h1{font-size:26px}.intro,.note{background:#1b2635;border:1px solid #344154;border-radius:12px;padding:15px;margin:14px 0}
+    body{margin:0;padding:20px;background:#10151f;color:#edf2f7;font-family:Arial,sans-serif;line-height:1.8}    main{max-width:1200px;margin:auto}h1{font-size:26px}.intro,.note{background:#1b2635;border:1px solid #344154;border-radius:12px;padding:15px;margin:14px 0}
     .note{border-color:#765b2c;background:#30291e}table{border-collapse:collapse;width:100%;min-width:900px;background:#1b2635}
     .scroll{overflow-x:auto;border-radius:10px}th,td{padding:12px;border-bottom:1px solid #344154;text-align:right;white-space:nowrap}
     th{background:#26364b}a{color:#8dc5ff}.muted{color:#b7c4d4;font-size:13px}
