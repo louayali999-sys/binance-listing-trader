@@ -1394,6 +1394,120 @@ async def historical_first10_study(minute: int = 0):
         conn.close()
 
 
+
+@app.get("/research/listings/cohort-audit")
+async def historical_listing_cohort_audit():
+    """Audit whether every candle sample maps to a genuine new Spot USDT listing."""
+    import re, math
+    conn=db()
+    try:
+        research_init(conn)
+        jobs=conn.execute("""SELECT article_code,symbol,start_time_ms,status,candle_count,error
+                             FROM research_listing_jobs""").fetchall()
+        job_map={r[0]:r for r in jobs}
+        announcements=conn.execute("""SELECT article_code,title,release_date_ms,asset_hint,body_text,pairs_json,page_no
+                                      FROM research_announcements ORDER BY release_date_ms DESC""").fetchall()
+        records=[]
+        for code,title,released,asset,body,pairs_json,page_no in announcements:
+            clean=re.sub(r"\s+"," ",(body or "").replace("\\n"," ")).strip()
+            tm=re.search(r"(20\d{2}-\d{2}-\d{2})\s+(\d{2}:\d{2})(?::\d{2})?\s*\(UTC\)",clean,re.I)
+            start_ms=None
+            if tm:
+                try:
+                    start_ms=int(datetime.strptime(tm.group(1)+" "+tm.group(2),"%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp()*1000)
+                except ValueError:
+                    pass
+            asset=(asset or "").strip().upper() or None
+            pairs=sorted(set(re.findall(r"\b([A-Z0-9]{2,20})/(USDT|USDC|BTC|BNB|FDUSD|TRY)\b",clean)))
+            stable=bool(asset and (asset.endswith("USD") or asset in {"USDC","USDT","BUSD","FDUSD","TUSD","USDP","DAI"}))
+            title_ok=("will list" in (title or "").lower() and not any(x in (title or "").lower() for x in ("futures","margin","bstocks")))
+            has_usdt=bool(asset and (asset,"USDT") in pairs)
+            job=job_map.get(code)
+            reasons=[]
+            if not title_ok: reasons.append("العنوان لا يثبت إدراج Spot جديد")
+            if not asset: reasons.append("رمز الأصل غير محدد")
+            if stable: reasons.append("عملة مستقرة أو منتج مرتبط بالدولار")
+            if not start_ms: reasons.append("وقت بدء التداول غير موجود أو غير قابل للقراءة")
+            if not has_usdt: reasons.append("لا يوجد زوج USDT مطابق للأصل")
+            if not job: reasons.append("لا توجد مهمة شموع مرتبطة بالإعلان")
+            candle_integrity=False
+            first10_valid=False
+            if job:
+                jcode,symbol,job_start,status,candle_count,error=job
+                if start_ms and int(job_start)!=start_ms: reasons.append("وقت مهمة الشموع لا يطابق وقت الإعلان")
+                if int(candle_count)==1440:
+                    bars=conn.execute("""SELECT open_time,open,high,low,close FROM research_market_candles
+                                         WHERE article_code=? ORDER BY open_time""",(code,)).fetchall()
+                    candle_integrity=(len(bars)==1440 and int(bars[0][0])==int(job_start)
+                        and int(bars[-1][0])==int(job_start)+1439*60000
+                        and all(int(bars[i][0])-int(bars[i-1][0])==60000 for i in range(1,len(bars)))
+                        and all(all(math.isfinite(float(v)) and float(v)>0 for v in row[1:5])
+                                and float(row[2])>=max(float(row[1]),float(row[3]),float(row[4]))
+                                and float(row[3])<=min(float(row[1]),float(row[2]),float(row[4])) for row in bars))
+                    first10_valid=(candle_integrity and len(bars)>=10 and
+                        all(int(bars[i][0])-int(bars[i-1][0])==60000 for i in range(1,10)))
+                if not candle_integrity: reasons.append("بيانات الشموع غير مكتملة أو بها فجوات/قيم غير سليمة")
+            eligible=bool(title_ok and asset and not stable and start_ms and has_usdt and job and
+                          int(job[2])==start_ms and candle_integrity and first10_valid)
+            if eligible: reasons=["مطابق لشروط عينة أول 10 دقائق"]
+            records.append({"article_code":code,"title":title,"symbol":job[1] if job else (asset+"USDT" if asset else None),
+                "asset":asset,"announcement_release_ms":released,"listing_start_ms":start_ms,
+                "pairs":[a+"/"+b for a,b in pairs],"page":page_no,
+                "job_status":job[3] if job else None,"candle_count":int(job[4]) if job else 0,
+                "candle_integrity_24h":candle_integrity,"eligible_first10":eligible,
+                "reason":"؛ ".join(reasons)})
+        symbol_counts={}
+        for r in records:
+            if r["eligible_first10"] and r["symbol"]:
+                symbol_counts[r["symbol"]]=symbol_counts.get(r["symbol"],0)+1
+        for r in records:
+            if r["eligible_first10"] and symbol_counts.get(r["symbol"],0)>1:
+                r["eligible_first10"]=False
+                r["reason"]="تكرار لنفس الرمز ضمن عينة الإعلانات؛ يحتاج مراجعة يدوية"
+        eligible=[r for r in records if r["eligible_first10"]]
+        return {"status":"ok","announcement_count":len(records),"job_count":len(jobs),
+            "eligible_first10_count":len(eligible),"excluded_or_review_count":len(records)-len(eligible),
+            "eligible_symbols":[r["symbol"] for r in eligible],
+            "records":records}
+    finally:
+        conn.close()
+
+
+@app.get("/research/listings/cohort-report", response_class=HTMLResponse)
+async def historical_listing_cohort_report():
+    data=await historical_listing_cohort_audit()
+    records=data.get("records",[])
+    rows=[]
+    for r in records:
+        state="مؤهل" if r["eligible_first10"] else "مستبعد / مراجعة"
+        color="#b7f0c2" if r["eligible_first10"] else "#ffd1a8"
+        rows.append("<tr><td>"+str(r.get("symbol") or "—")+"</td><td>"+state+"</td><td>"+
+            str(r.get("job_status") or "—")+"</td><td>"+str(r.get("candle_count",0))+"</td><td>"+
+            str(r.get("reason") or "—")+"</td><td>"+str(r.get("title") or "—")+"</td></tr>")
+    html="""<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1"><title>تدقيق عينة العملات</title>
+    <style>body{font-family:Arial,sans-serif;background:#10151f;color:#edf2f7;margin:0;padding:22px}
+    main{max-width:1200px;margin:auto}h1{font-size:25px}p{line-height:1.8;color:#c4cedb}
+    .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+    .card{background:#1b2635;padding:16px;border-radius:12px}.n{font-size:28px;font-weight:bold}
+    .muted{font-size:13px;color:#aab7c7}.tablewrap{overflow:auto;margin-top:18px}
+    table{border-collapse:collapse;width:100%;min-width:950px;background:#1b2635}
+    th,td{padding:11px;text-align:right;border-bottom:1px solid #344154;vertical-align:top}
+    th{background:#26364b}a{color:#8dc5ff}</style></head><body><main>
+    <h1>تدقيق عينة العملات قبل اعتماد الدراسة</h1>
+    <p>هذا التدقيق يطابق كل إعلان من Binance مع رمز الأصل وزوج USDT ووقت بدء التداول وبيانات الشموع. لا يتم اعتماد العملة في دراسة أول 10 دقائق إلا بعد اجتياز الشروط كلها.</p>
+    <div class="cards">
+    <div class="card"><div class="muted">الإعلانات المحفوظة</div><div class="n">"""+str(data.get("announcement_count",0))+"""</div></div>
+    <div class="card"><div class="muted">مهام الشموع</div><div class="n">"""+str(data.get("job_count",0))+"""</div></div>
+    <div class="card"><div class="muted">عملات مؤهلة بعد التدقيق</div><div class="n">"""+str(data.get("eligible_first10_count",0))+"""</div></div>
+    <div class="card"><div class="muted">مستبعدة أو تحتاج مراجعة</div><div class="n">"""+str(data.get("excluded_or_review_count",0))+"""</div></div></div>
+    <p>«مؤهل» يعني أن الإعلان يطابق إدراج Spot جديداً، وله وقت تداول وزوج USDT مطابق، وأن 24 ساعة من الشموع مكتملة ومتتابعة وسليمة. الحالات الأخرى لا تدخل في الحساب النهائي قبل المراجعة.</p>
+    <div class="tablewrap"><table><thead><tr><th>الرمز</th><th>الحالة</th><th>حالة البيانات</th><th>عدد الشموع</th><th>سبب القرار</th><th>إعلان Binance</th></tr></thead><tbody>"""+ "".join(rows)+"""</tbody></table></div>
+    <p class="muted"><a href="/research/listings/first10-report">العودة إلى دراسة أول 10 دقائق</a> · <a href="/">الداشبورد</a></p>
+    </main></body></html>"""
+    return HTMLResponse(html)
+
+
 @app.get("/research/listings/first10-report", response_class=HTMLResponse)
 async def historical_first10_report():
     data=await historical_first10_study(minute=0)
