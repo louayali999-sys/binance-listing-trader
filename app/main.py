@@ -1265,6 +1265,63 @@ async def historical_listing_detail(symbol: str = "APTUSDT", minutes: int = 15):
         conn.close()
 
 
+@app.get("/research/listings/trade-audit")
+async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int = 1):
+    # Fetch Binance aggregate trades for a bounded opening window. This verifies
+    # whether the candle high came from actual executions and measures quantity
+    # traded near that high; it does not imply that a large order could fill there.
+    import math
+    symbol=symbol.upper().strip()
+    minutes=min(max(minutes,1),5)
+    conn=db()
+    try:
+        job=conn.execute("""SELECT symbol,start_time_ms FROM research_listing_jobs
+                            WHERE symbol=? ORDER BY start_time_ms DESC LIMIT 1""",(symbol,)).fetchone()
+    finally:
+        conn.close()
+    if not job:
+        return {"status":"not_found","symbol":symbol}
+    start_ms=int(job[1]); end_ms=start_ms+minutes*60000
+    async with httpx.AsyncClient() as client:
+        params={"symbol":symbol,"startTime":start_ms,"endTime":end_ms-1,"limit":1000}
+        data=[]; pages=0; next_id=None
+        while pages<50:
+            if next_id is not None:
+                params={"symbol":symbol,"fromId":next_id,"limit":1000}
+            response=await client.get(f"{BINANCE_BASE_URL}/api/v3/aggTrades",params=params,timeout=25)
+            response.raise_for_status()
+            batch=response.json()
+            pages+=1
+            if not batch:
+                break
+            in_window=[x for x in batch if start_ms<=int(x["T"])<end_ms]
+            data.extend(in_window)
+            last_id=int(batch[-1]["a"])
+            if int(batch[-1]["T"])>=end_ms-1 or len(batch)<1000:
+                break
+            next_id=last_id+1
+            await asyncio.sleep(0.12)
+    if not data:
+        return {"status":"no_trade_data","symbol":symbol,"start_ms":start_ms,"end_ms":end_ms,"pages":pages}
+    prices=[float(x["p"]) for x in data]
+    peak=max(prices)
+    peak_trades=[x for x in data if float(x["p"])==peak]
+    near=[x for x in data if float(x["p"])>=peak*0.99]
+    peak_qty=sum(float(x["q"]) for x in peak_trades)
+    near_qty=sum(float(x["q"]) for x in near)
+    near_quote=sum(float(x["p"])*float(x["q"]) for x in near)
+    notionals=[float(x["p"])*float(x["q"]) for x in data]
+    return {"status":"ok","symbol":symbol,"window_minutes":minutes,"start_ms":start_ms,
+        "end_ms":end_ms,"aggregate_trades_returned":len(data),"pages_fetched":pages,
+        "reached_window_end":bool(data and int(data[-1]["T"])>=end_ms-1),
+        "trade_price_high":peak,"peak_trade_count":len(peak_trades),
+        "base_quantity_at_peak":peak_qty,"quote_notional_at_peak":peak*peak_qty,
+        "trades_within_1pct_of_peak":len(near),"base_quantity_within_1pct":near_qty,
+        "quote_notional_within_1pct":near_quote,
+        "max_single_trade_quote_notional":max(notionals),
+        "warning":"Executed trade tape confirms prints, not available order-book depth or guaranteed fill size."}
+
+
 @app.get("/research/listings/candle-status")
 async def historical_listing_candle_status():
     conn=db()
