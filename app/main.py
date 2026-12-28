@@ -1336,7 +1336,8 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
     notionals=[float(x["p"])*float(x["q"]) for x in data]
     return {"status":"ok","symbol":symbol,"window_minutes":minutes,"start_ms":start_ms,
         "end_ms":end_ms,"aggregate_trades_returned":len(data),"pages_fetched":pages,"official_daily_archive_used":archive_used,
-        "reached_window_end":bool(data and int(data[-1]["T"])>=end_ms-1),
+        "archive_scan_complete":archive_used,
+        "last_trade_timestamp_ms":max(int(x["T"]) for x in data),
         "trade_price_high":peak,"peak_trade_count":len(peak_trades),
         "base_quantity_at_peak":peak_qty,"quote_notional_at_peak":peak*peak_qty,
         "trades_within_1pct_of_peak":len(near),"base_quantity_within_1pct":near_qty,
