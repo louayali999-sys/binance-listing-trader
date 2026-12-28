@@ -1061,14 +1061,17 @@ async def historical_listing_research_audit():
         audited=[]
         for title, released, page_no, asset, body, pairs in rows:
             body=body or ""
-            tm=re.search(r"(20\\d{2}-\\d{2}-\\d{2})\\s+(\\d{2}:\\d{2})(?::\\d{2})?\\s*\\(UTC\\)",body,re.I)
+            # Binance CMS rich text is flattened with literal backslash-n separators.
+            clean=re.sub(r"\\\\+n", " ", body)
+            clean=re.sub(r"\\s+", " ", clean)
+            tm=re.search(r"(20\\d{2}-\\d{2}-\\d{2})\\s+(\\d{2}:\\d{2})(?::\\d{2})?\\s*\\(UTC\\)",clean,re.I)
             start_ms=None
             if tm:
                 try:
                     start_ms=int(datetime.strptime(tm.group(1)+" "+tm.group(2),"%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp()*1000)
                 except ValueError:
                     pass
-            pair_list=sorted(set(re.findall(r"\\b([A-Z0-9]{2,20})/(USDT|USDC|BTC|BNB|FDUSD|TRY)\\b",body)))
+            pair_list=sorted(set(re.findall(r"\\b([A-Z0-9]{2,20})/(USDT|USDC|BTC|BNB|FDUSD|TRY)\\b",clean)))
             stable=bool(asset and (asset.upper().endswith("USD") or asset.upper() in {"USDC","USDT","BUSD","FDUSD","TUSD","USDP","DAI"}))
             non_listing=any(x in title.lower() for x in ("will list and open trading","will list")) is False
             eligible=bool(asset and start_ms and pair_list and not stable and not non_listing)
