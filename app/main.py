@@ -894,6 +894,11 @@ def research_init(conn):
     columns={r[1] for r in conn.execute("PRAGMA table_info(research_announcements)").fetchall()}
     if "asset_hint" not in columns:
         conn.execute("ALTER TABLE research_announcements ADD COLUMN asset_hint TEXT")
+    import re
+    for code,title,hint in conn.execute("SELECT article_code,title,asset_hint FROM research_announcements WHERE asset_hint IS NULL").fetchall():
+        m=re.search(r"\(([^()]{2,20})\)",title)
+        if not m: m=re.search(r"will list\s+([A-Z0-9]{2,20})",title,re.I)
+        if m: conn.execute("UPDATE research_announcements SET asset_hint=? WHERE article_code=?",(m.group(1).strip().upper(),code))
     conn.execute("INSERT OR IGNORE INTO research_import_state(key,value) VALUES('next_page','1')")
     conn.commit()
 
@@ -979,10 +984,10 @@ async def historical_listing_import_tick(client):
                         pairs=detail.get("pairs") if isinstance(detail,dict) else None
                         # Do not silently equate a new pair with a newly listed asset.
                         import re
-                        match=re.search(r"\\(([^()]{2,20})\\)",title)
+                        match=re.search(r"\(([^()]{2,20})\)",title)
                         asset_hint=match.group(1).strip() if match else None
                         if not asset_hint:
-                            after=re.search(r"will list\\s+([A-Z0-9]{2,20})",title,re.I)
+                            after=re.search(r"will list\s+([A-Z0-9]{2,20})",title,re.I)
                             asset_hint=after.group(1).upper() if after else None
                         classification="needs_asset_and_time_validation"
                         if asset_hint and asset_hint.endswith("USD"):
