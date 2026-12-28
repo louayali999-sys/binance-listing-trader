@@ -1301,8 +1301,31 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
                 break
             next_id=last_id+1
             await asyncio.sleep(0.12)
+    archive_used=False
     if not data:
-        return {"status":"no_trade_data","symbol":symbol,"start_ms":start_ms,"end_ms":end_ms,"pages":pages}
+        # Binance's live REST aggregate-trades endpoint may not expose very old
+        # history. Fall back to the official daily public data archive.
+        import csv, io, zipfile
+        day=datetime.fromtimestamp(start_ms/1000,tz=timezone.utc).strftime("%Y-%m-%d")
+        archive_url=f"https://data.binance.vision/data/spot/daily/aggTrades/{symbol}/{symbol}-aggTrades-{day}.zip"
+        async with httpx.AsyncClient() as archive_client:
+            archive_response=await archive_client.get(archive_url,timeout=100)
+            if archive_response.status_code==200:
+                with zipfile.ZipFile(io.BytesIO(archive_response.content)) as zf:
+                    csv_name=next((n for n in zf.namelist() if n.lower().endswith(".csv")),None)
+                    if csv_name:
+                        with zf.open(csv_name) as raw:
+                            reader=csv.reader(io.TextIOWrapper(raw,encoding="utf-8"))
+                            for row in reader:
+                                if len(row)<8 or not row[0].isdigit():
+                                    continue
+                                ts=int(row[5])
+                                if start_ms<=ts<end_ms:
+                                    data.append({"a":int(row[0]),"p":row[1],"q":row[2],"T":ts})
+                archive_used=True
+    if not data:
+        return {"status":"no_trade_data","symbol":symbol,"start_ms":start_ms,"end_ms":end_ms,
+                "pages":pages,"archive_attempted":True}
     prices=[float(x["p"]) for x in data]
     peak=max(prices)
     peak_trades=[x for x in data if float(x["p"])==peak]
@@ -1312,7 +1335,7 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
     near_quote=sum(float(x["p"])*float(x["q"]) for x in near)
     notionals=[float(x["p"])*float(x["q"]) for x in data]
     return {"status":"ok","symbol":symbol,"window_minutes":minutes,"start_ms":start_ms,
-        "end_ms":end_ms,"aggregate_trades_returned":len(data),"pages_fetched":pages,
+        "end_ms":end_ms,"aggregate_trades_returned":len(data),"pages_fetched":pages,"official_daily_archive_used":archive_used,
         "reached_window_end":bool(data and int(data[-1]["T"])>=end_ms-1),
         "trade_price_high":peak,"peak_trade_count":len(peak_trades),
         "base_quantity_at_peak":peak_qty,"quote_notional_at_peak":peak*peak_qty,
