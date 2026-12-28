@@ -1360,6 +1360,74 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
         "warning":"Executed trade tape confirms prints, not available order-book depth or guaranteed fill size."}
 
 
+@app.get("/research/listings/execution-feasibility")
+async def historical_listing_execution_feasibility(limit: int = 20, minutes: int = 10):
+    limit=min(max(limit,1),30)
+    minutes=min(max(minutes,1),10)
+    study=await historical_first10_study(minute=0)
+    candidates=[]
+    for coin in study.get("per_coin") or []:
+        h=coin.get("horizons",{}).get(str(minutes),{})
+        candidates.append({"symbol":coin["symbol"],"first_open":coin["first_open"],
+            "peak_gain_pct":h.get("peak_gain_pct",0),"peak_minute":h.get("peak_minute")})
+    candidates.sort(key=lambda x:x["peak_gain_pct"],reverse=True)
+    selected=candidates[:limit]
+    semaphore=asyncio.Semaphore(2)
+    async def audit_one(item):
+        async with semaphore:
+            try:
+                audit=await historical_listing_trade_audit(item["symbol"],minutes)
+                return {**item,"trade_audit":audit}
+            except Exception as exc:
+                return {**item,"trade_audit":{"status":"error","message":str(exc)[:240]}}
+    audited=await asyncio.gather(*(audit_one(x) for x in selected))
+    summary={}
+    for size in (100,500,1000):
+        summary[str(size)]={}
+        for multiple in ("4x","5x","10x","20x"):
+            count=0
+            for item in audited:
+                amount=item.get("trade_audit",{}).get("target_turnover_at_or_above_price",{}).get(multiple,{}).get("quote_notional_usdt",0)
+                if amount>=size: count+=1
+            summary[str(size)][multiple]=count
+    return {"status":"ok","audited_cohort_size":study.get("sample_size"),
+        "candidate_count":len(candidates),"audited_count":len(audited),"window_minutes":minutes,
+        "summary":summary,"results":audited,
+        "methodology_warning":"Executed trade turnover at/above a target price is NOT proof that a simulated sell order of the same size would fill. AggTrades do not reveal historical order-book depth or queue position. This is a liquidity activity screen, not realized P&L."}
+
+
+@app.get("/research/listings/execution-report", response_class=HTMLResponse)
+async def historical_listing_execution_report(limit: int = 20, minutes: int = 10):
+    data=await historical_listing_execution_feasibility(limit,minutes)
+    rows=[]
+    for item in data.get("results",[]):
+        audit=item.get("trade_audit",{})
+        turnover=audit.get("target_turnover_at_or_above_price",{})
+        vals=[]
+        for target in ("4x","5x","10x","20x"):
+            amount=turnover.get(target,{}).get("quote_notional_usdt")
+            vals.append("{:,.0f} USDT".format(amount) if isinstance(amount,(int,float)) else "غير متاح")
+        rows.append("<tr><td>{}</td><td>{:.1f}%</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+            item["symbol"],item["peak_gain_pct"],item.get("peak_minute") or "—",
+            audit.get("aggregate_trades_returned","—"),vals[0],vals[1],vals[2],vals[3]))
+    html="""<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>اختبار قابلية تنفيذ الأرباح</title><style>body{font-family:Arial;background:#10151f;color:#edf2f7;padding:22px;margin:0}
+    main{max-width:1250px;margin:auto}p{line-height:1.8;color:#c4cedb}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}
+    .card{background:#1b2635;padding:16px;border-radius:12px}.n{font-size:26px;font-weight:bold}.wrap{overflow:auto;margin-top:18px}
+    table{border-collapse:collapse;width:100%;min-width:1050px;background:#1b2635}th,td{padding:11px;border-bottom:1px solid #344154;text-align:right}
+    th{background:#26364b}a{color:#8dc5ff}.warning{background:#352a1e;padding:14px;border-radius:10px}</style></head><body><main>
+    <h1>هل يمكن تنفيذ الأرباح فعلياً؟</h1>
+    <p>فحصنا أعلى العملات أداءً ضمن العينة المدققة، وجمعنا الصفقات المنفذة فعلياً في أول """+str(minutes)+""" دقائق. الجدول يعرض قيمة التداول التي حدثت عند السعر المستهدف أو أعلى منه.</p>
+    <div class="cards"><div class="card"><div>حجم العينة المدققة</div><div class="n">"""+str(data.get("audited_cohort_size",0))+"""</div></div>
+    <div class="card"><div>عملات تم فحص تداولاتها</div><div class="n">"""+str(data.get("audited_count",0))+"""</div></div>
+    <div class="card"><div>نافذة التداول</div><div class="n">"""+str(minutes)+""" دقائق</div></div></div>
+    <div class="warning"><b>تنبيه أساسي:</b> قيمة التداول عند السعر المستهدف ليست سيولة مضمونة لبيع طلبك. هذه الصفقات قد تكون مشتريات أو مبيعات لأطراف أخرى، ولا تكشف عمق دفتر الأوامر التاريخي أو ترتيب طلبك في الطابور. لذلك لا نعتبرها ربحاً قابلاً للتحقيق.</div>
+    <div class="wrap"><table><thead><tr><th>العملة</th><th>أقصى ارتفاع نظري</th><th>دقيقة القمة</th><th>عدد الصفقات المجمعة</th><th>تداول 4x+</th><th>تداول 5x+</th><th>تداول 10x+</th><th>تداول 20x+</th></tr></thead><tbody>"""+ "".join(rows)+"""</tbody></table></div>
+    <p><a href="/research/listings/first10-report">دراسة أول 10 دقائق</a> · <a href="/research/listings/cohort-report">تدقيق العملات</a> · <a href="/">الداشبورد</a></p>
+    </main></body></html>"""
+    return HTMLResponse(html)
+
+
 @app.get("/research/listings/first10-study")
 async def historical_first10_study(minute: int = 0):
     import math, statistics
