@@ -1392,8 +1392,9 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
 
 
 @app.get("/research/listings/execution-feasibility")
-async def historical_listing_execution_feasibility(limit: int = 20, minutes: int = 10):
+async def historical_listing_execution_feasibility(limit: int = 20, minutes: int = 10, offset: int = 0):
     limit=min(max(limit,1),30)
+    offset=max(0,offset)
     minutes=min(max(minutes,1),10)
     study=await historical_first10_study(minute=0)
     candidates=[]
@@ -1402,7 +1403,7 @@ async def historical_listing_execution_feasibility(limit: int = 20, minutes: int
         candidates.append({"symbol":coin["symbol"],"first_open":coin["first_open"],
             "peak_gain_pct":h.get("peak_gain_pct",0),"peak_minute":h.get("peak_minute")})
     candidates.sort(key=lambda x:x["peak_gain_pct"],reverse=True)
-    selected=candidates[:limit]
+    selected=candidates[offset:offset+limit]
     semaphore=asyncio.Semaphore(2)
     async def audit_one(item):
         async with semaphore:
@@ -1426,14 +1427,14 @@ async def historical_listing_execution_feasibility(limit: int = 20, minutes: int
         realistic[str(threshold)]={"coins_with_first_second_vwap_to_peak_gain_at_least_pct":sum(
             1 for item in audited if item.get("trade_audit",{}).get("realistic_entry_metrics",{}).get("first_1s_vwap",{}).get("peak_gain_pct",-999)>=threshold)}
     return {"status":"ok","audited_cohort_size":study.get("sample_size"),
-        "candidate_count":len(candidates),"audited_count":len(audited),"window_minutes":minutes,
+        "candidate_count":len(candidates),"offset":offset,"audited_count":len(audited),"window_minutes":minutes,
         "realistic_entry_gain_summary":realistic,"exit_side_liquidity_proxy":summary,"results":audited,
         "methodology_warning":"Executed trade turnover at/above a target price is NOT proof that a simulated sell order of the same size would fill. AggTrades do not reveal historical order-book depth or queue position. This is a liquidity activity screen, not realized P&L."}
 
 
 @app.get("/research/listings/execution-report", response_class=HTMLResponse)
-async def historical_listing_execution_report(limit: int = 20, minutes: int = 10):
-    data=await historical_listing_execution_feasibility(limit,minutes)
+async def historical_listing_execution_report(limit: int = 20, minutes: int = 10, offset: int = 0):
+    data=await historical_listing_execution_feasibility(limit,minutes,offset)
     rows=[]
     for item in data.get("results",[]):
         audit=item.get("trade_audit",{})
