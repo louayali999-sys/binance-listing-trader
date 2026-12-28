@@ -198,6 +198,7 @@ async def monitor():
             try:
                 await scan_once(client)
                 await collect_recent_listing_candles(client)
+                await historical_listing_import_tick(client)
                 paper_tick()
             except Exception:
                 log.exception("Monitoring cycle failed; will retry")
@@ -878,3 +879,145 @@ async def diagnose_listing_announcements(page_no: int = 1, page_size: int = 100)
         except Exception as exc:
             log.exception("Binance listing announcement diagnostic failed")
             return {"status": "failed", "error": str(exc)}
+
+
+# Historical Binance listing research importer. Kept separate from live paper-trading tables.
+def research_init(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS research_announcements (
+      article_code TEXT PRIMARY KEY, title TEXT NOT NULL, release_date_ms INTEGER,
+      pairs_json TEXT, body_text TEXT, classification TEXT NOT NULL,
+      imported_at TEXT NOT NULL, page_no INTEGER NOT NULL
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS research_import_state (
+      key TEXT PRIMARY KEY, value TEXT NOT NULL
+    )""")
+    conn.execute("INSERT OR IGNORE INTO research_import_state(key,value) VALUES('next_page','1')")
+    conn.commit()
+
+
+def _flatten_rich_text(value):
+    parts = []
+    def walk(x):
+        if isinstance(x, str):
+            s=x.strip()
+            if s: parts.append(s)
+        elif isinstance(x, dict):
+            for k,v in x.items():
+                if k.lower() in ('text','content','children','value','paragraph','title'):
+                    walk(v)
+                elif isinstance(v,(dict,list)):
+                    walk(v)
+        elif isinstance(x,list):
+            for item in x: walk(item)
+    try:
+        walk(json.loads(value) if isinstance(value,str) and value.lstrip().startswith(('{','[')) else value)
+    except Exception:
+        if isinstance(value,str): parts.append(value)
+    # preserve order while removing adjacent duplicates
+    out=[]
+    for p in parts:
+        if not out or out[-1] != p: out.append(p)
+    return "\\n".join(out)
+
+
+async def historical_listing_import_tick(client):
+    conn=db()
+    try:
+        research_init(conn)
+        qualified=conn.execute("SELECT COUNT(*) FROM research_announcements").fetchone()[0]
+        if qualified >= 100:
+            return {"done":True,"saved":qualified}
+        page=int(conn.execute("SELECT value FROM research_import_state WHERE key='next_page'").fetchone()[0])
+    finally:
+        conn.close()
+
+    list_url="https://www.binance.com/bapi/composite/v1/public/cms/article/list/query"
+    detail_url="https://www.binance.com/bapi/composite/v1/public/cms/article/detail/query"
+    headers={"User-Agent":"Mozilla/5.0 BinanceListingResearch/1.0","clienttype":"web","lang":"en","Referer":"https://www.binance.com/"}
+    processed_pages=0
+    saved_now=0
+    async with httpx.AsyncClient(headers=headers,timeout=25) as research_client:
+        # Bounded batches: ten archive pages per monitor cycle, with sequential detail requests.
+        for page_no in range(page,min(page+10,117)):
+            try:
+                resp=await research_client.get(list_url,params={"type":1,"catalogId":48,"pageNo":page_no,"pageSize":20})
+                resp.raise_for_status()
+                payload=resp.json()
+                catalogs=payload.get("data",{}).get("catalogs",[])
+                catalog=next((x for x in catalogs if x.get("catalogId")==48),{})
+                articles=catalog.get("articles",[])
+                if not articles:
+                    conn=db()
+                    try:
+                        research_init(conn)
+                        conn.execute("UPDATE research_import_state SET value=? WHERE key='next_page'",(str(page_no+1),))
+                        conn.commit()
+                    finally: conn.close()
+                    processed_pages+=1
+                    continue
+                for article in articles:
+                    title=article.get("title","")
+                    low=title.lower()
+                    if "will list" not in low or any(x in low for x in ("futures","bstocks","margin")):
+                        continue
+                    code=article.get("code")
+                    if not code: continue
+                    check=db()
+                    try:
+                        research_init(check)
+                        exists=check.execute("SELECT 1 FROM research_announcements WHERE article_code=?",(code,)).fetchone()
+                    finally: check.close()
+                    if exists: continue
+                    try:
+                        dr=await research_client.get(detail_url,params={"articleCode":code})
+                        dr.raise_for_status()
+                        detail=dr.json().get("data",{})
+                        body=_flatten_rich_text(detail.get("body","")) if isinstance(detail,dict) else ""
+                        pairs=detail.get("pairs") if isinstance(detail,dict) else None
+                        # Do not silently equate a new pair with a newly listed asset.
+                        classification="needs_asset_and_time_validation"
+                        if not pairs:
+                            classification="candidate_missing_pair_metadata"
+                        conn=db()
+                        try:
+                            research_init(conn)
+                            conn.execute("""INSERT OR IGNORE INTO research_announcements
+                              (article_code,title,release_date_ms,pairs_json,body_text,classification,imported_at,page_no)
+                              VALUES(?,?,?,?,?,?,?,?)""",
+                              (code,title,article.get("releaseDate"),json.dumps(pairs,ensure_ascii=False),body,classification,datetime.now(timezone.utc).isoformat(),page_no))
+                            conn.commit()
+                            saved_now+=1
+                        finally: conn.close()
+                        await asyncio.sleep(0.15)
+                    except Exception:
+                        log.exception("Historical listing detail import failed for article %s",code)
+                conn=db()
+                try:
+                    research_init(conn)
+                    conn.execute("UPDATE research_import_state SET value=? WHERE key='next_page'",(str(page_no+1),))
+                    conn.commit()
+                finally: conn.close()
+                processed_pages+=1
+                await asyncio.sleep(0.2)
+            except Exception:
+                log.exception("Historical listing archive page %s failed",page_no)
+                break
+    conn=db()
+    try:
+        research_init(conn)
+        total=conn.execute("SELECT COUNT(*) FROM research_announcements").fetchone()[0]
+        next_page=int(conn.execute("SELECT value FROM research_import_state WHERE key='next_page'").fetchone()[0])
+        return {"done":total>=100 or next_page>116,"saved_total":total,"saved_this_cycle":saved_now,"pages_this_cycle":processed_pages,"next_page":next_page}
+    finally: conn.close()
+
+
+@app.get("/research/listings/status")
+async def historical_listing_research_status():
+    conn=db()
+    try:
+        research_init(conn)
+        total=conn.execute("SELECT COUNT(*) FROM research_announcements").fetchone()[0]
+        page=int(conn.execute("SELECT value FROM research_import_state WHERE key='next_page'").fetchone()[0])
+        rows=conn.execute("SELECT title,release_date_ms,classification,page_no FROM research_announcements ORDER BY release_date_ms DESC LIMIT 20").fetchall()
+        return {"status":"ok","source":"Binance official Spot listing announcement CMS","saved_announcements":total,"target":100,"next_archive_page":page,"latest_saved":[{"title":r[0],"release_date_ms":r[1],"classification":r[2],"page":r[3]} for r in rows]}
+    finally: conn.close()
