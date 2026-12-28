@@ -1330,9 +1330,20 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
     if not data:
         return {"status":"no_trade_data","symbol":symbol,"start_ms":start_ms,"end_ms":end_ms,
                 "pages":pages,"archive_attempted":True}
+    data.sort(key=lambda x:int(x["T"]))
     prices=[float(x["p"]) for x in data]
     peak=max(prices)
     peak_trades=[x for x in data if float(x["p"])==peak]
+    first_trade=data[0]
+    first_ts=int(first_trade["T"])
+    opening_activity={}
+    for seconds in (1,5,10,30,60):
+        window=[x for x in data if int(x["T"])<first_ts+seconds*1000]
+        q=sum(float(x["p"])*float(x["q"]) for x in window)
+        qty=sum(float(x["q"]) for x in window)
+        opening_activity[str(seconds)+"s"]={"trade_count":len(window),"quote_notional_usdt":q,
+            "base_quantity":qty,"vwap":q/qty if qty else None,
+            "last_trade_price":float(window[-1]["p"]) if window else None}
     near=[x for x in data if float(x["p"])>=peak*0.99]
     peak_qty=sum(float(x["q"]) for x in peak_trades)
     near_qty=sum(float(x["q"]) for x in near)
@@ -1352,6 +1363,9 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
         "end_ms":end_ms,"aggregate_trades_returned":len(data),"pages_fetched":pages,"official_daily_archive_used":archive_used,
         "archive_scan_complete":archive_used,
         "last_trade_timestamp_ms":max(int(x["T"]) for x in data),
+        "first_executed_trade":{"timestamp_ms":first_ts,"price":float(first_trade["p"]),
+            "quantity":float(first_trade["q"]),"quote_notional_usdt":float(first_trade["p"])*float(first_trade["q"])},
+        "opening_activity_from_first_print":opening_activity,
         "trade_price_high":peak,"peak_trade_count":len(peak_trades),
         "base_quantity_at_peak":peak_qty,"quote_notional_at_peak":peak*peak_qty,
         "trades_within_1pct_of_peak":len(near),"base_quantity_within_1pct":near_qty,
