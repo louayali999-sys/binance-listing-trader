@@ -935,7 +935,7 @@ async def historical_listing_import_tick(client):
     try:
         research_init(conn)
         qualified=conn.execute("SELECT COUNT(*) FROM research_announcements").fetchone()[0]
-        if qualified >= 200:
+        if qualified >= 300:
             return {"done":True,"saved":qualified}
         page=int(conn.execute("SELECT value FROM research_import_state WHERE key='next_page'").fetchone()[0])
     finally:
@@ -1025,7 +1025,7 @@ async def historical_listing_import_tick(client):
         research_init(conn)
         total=conn.execute("SELECT COUNT(*) FROM research_announcements").fetchone()[0]
         next_page=int(conn.execute("SELECT value FROM research_import_state WHERE key='next_page'").fetchone()[0])
-        return {"done":total>=200 or next_page>116,"saved_total":total,"saved_this_cycle":saved_now,"pages_this_cycle":processed_pages,"next_page":next_page}
+        return {"done":total>=300 or next_page>116,"saved_total":total,"saved_this_cycle":saved_now,"pages_this_cycle":processed_pages,"next_page":next_page}
     finally: conn.close()
 
 
@@ -1264,7 +1264,7 @@ async def historical_listing_research_audit():
         ready=[x for x in audited if x["eligible"]]
         return {"status":"ok","announcement_count":len(audited),"eligible_with_time_and_pair":len(ready),
             "missing_open_time":sum(x["reason"]=="missing_open_time" for x in audited),
-            "missing_spot_pair":sum(x["reason"]=="missing_spot_pair" for x in audited),
+            "missing_usdt_pair":sum(x["reason"]=="missing_usdt_pair" for x in audited),
             "excluded_stablecoin_or_usd":sum(x["reason"]=="stablecoin_or_usd_product" for x in audited),
             "latest_eligible":ready[:30],"latest_review":audited[:10]}
     finally:
