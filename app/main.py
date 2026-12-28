@@ -1347,6 +1347,9 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
             "seller_taker_quote_usdt":sum(float(x["p"])*float(x["q"]) for x in window if x.get("m",False)),
             "last_trade_price":float(window[-1]["p"]) if window else None}
     near=[x for x in data if float(x["p"])>=peak*0.99]
+    post_entry_trades=[x for x in data if int(x["T"])>=first_ts+1000]
+    post_entry_peak=max((float(x["p"]) for x in post_entry_trades),default=None)
+    post_entry_peak_trade=next((x for x in post_entry_trades if float(x["p"])==post_entry_peak),None)
     peak_qty=sum(float(x["q"]) for x in peak_trades)
     near_qty=sum(float(x["q"]) for x in near)
     near_quote=sum(float(x["p"])*float(x["q"]) for x in near)
@@ -1355,11 +1358,14 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
     opening_vwap_1s=opening_activity.get("1s",{}).get("vwap")
     opening_vwap_5s=opening_activity.get("5s",{}).get("vwap")
     realistic_entry_metrics={}
-    for label,entry in (("first_1s_vwap",opening_vwap_1s),("first_5s_vwap",opening_vwap_5s)):
-        if entry and entry>0:
+    for label,entry,seconds in (("first_1s_vwap",opening_vwap_1s,1),("first_5s_vwap",opening_vwap_5s,5)):
+        remaining=[x for x in data if int(x["T"])>=first_ts+seconds*1000]
+        post_peak=max((float(x["p"]) for x in remaining),default=None)
+        if entry and entry>0 and post_peak is not None:
             realistic_entry_metrics[label]={"entry_price_proxy":entry,
-                "peak_gain_pct":(peak/entry-1)*100,
-                "last_trade_gain_pct":(float(data[-1]["p"])/entry-1)*100}
+                "entry_window_seconds":seconds,"peak_price_after_entry_window":post_peak,
+                "peak_gain_pct":(post_peak/entry-1)*100,
+                "last_trade_gain_pct":(float(remaining[-1]["p"])/entry-1)*100 if remaining else None}
     target_turnover={}
     if first_open and first_open>0:
         for multiple in (2,4,5,10,20):
@@ -1376,7 +1382,7 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
     if opening_vwap_1s and opening_vwap_1s>0:
         for multiple in (2,3,4,5,10,20):
             target=opening_vwap_1s*multiple
-            at_or_above=[x for x in data if float(x["p"])>=target]
+            at_or_above=[x for x in post_entry_trades if float(x["p"])>=target]
             quote=sum(float(x["p"])*float(x["q"]) for x in at_or_above)
             realistic_target_turnover[str(multiple)+"x"]={"target_price":target,
                 "aggregate_trade_count":len(at_or_above),
@@ -1389,7 +1395,8 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
             "quantity":float(first_trade["q"]),"quote_notional_usdt":float(first_trade["p"])*float(first_trade["q"])},
         "opening_activity_from_first_print":opening_activity,
         "realistic_entry_metrics":realistic_entry_metrics,
-        "peak_price_in_window":peak,
+        "peak_price_in_window":peak,"peak_price_after_first_second":post_entry_peak,
+        "seconds_to_peak_after_entry_window":((int(post_entry_peak_trade["T"])-first_ts)/1000 if post_entry_peak_trade else None),
         "peak_gain_from_first_candle_open_pct":(peak/first_open-1)*100 if first_open else None,
         "target_turnover_at_or_above_price":target_turnover,
         "realistic_entry_target_turnover":realistic_target_turnover,"pages_fetched":pages,"official_daily_archive_used":archive_used,
