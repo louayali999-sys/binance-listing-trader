@@ -1346,6 +1346,54 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
         "warning":"Executed trade tape confirms prints, not available order-book depth or guaranteed fill size."}
 
 
+@app.get("/research/listings/first10-study")
+async def historical_first10_study():
+    import math, statistics
+    conn=db()
+    try:
+        jobs=conn.execute("""SELECT article_code,symbol,start_time_ms
+                             FROM research_listing_jobs WHERE status='complete'
+                             ORDER BY start_time_ms DESC""").fetchall()
+        rows_out=[]; excluded={"missing_or_incomplete":0,"bad_timestamps":0,"bad_ohlc":0}
+        for code,symbol,start_ms in jobs:
+            bars=conn.execute("""SELECT open_time,open,high,low,close
+                                 FROM research_market_candles WHERE article_code=?
+                                 ORDER BY open_time LIMIT 10""",(code,)).fetchall()
+            if len(bars)!=10:
+                excluded["missing_or_incomplete"]+=1; continue
+            times=[int(x[0]) for x in bars]
+            if times[0]!=int(start_ms) or any(times[i]-times[i-1]!=60000 for i in range(1,10)):
+                excluded["bad_timestamps"]+=1; continue
+            vals=[[float(x[j]) for x in bars] for j in range(1,5)]
+            opens,highs,lows,closes=vals
+            if any(not math.isfinite(v) or v<=0 for arr in vals for v in arr) or any(highs[i]<max(opens[i],lows[i],closes[i]) or lows[i]>min(opens[i],highs[i],closes[i]) for i in range(10)):
+                excluded["bad_ohlc"]+=1; continue
+            base=opens[0]
+            horizons={}
+            for m in range(1,11):
+                peak=max(highs[:m]); peak_close=max(closes[:m])
+                horizons[str(m)]={"peak_gain_pct":(peak/base-1)*100,
+                    "best_close_gain_pct":(peak_close/base-1)*100,
+                    "end_close_gain_pct":(closes[m-1]/base-1)*100,
+                    "peak_minute":highs[:m].index(peak)+1}
+            rows_out.append({"symbol":symbol,"listing_start_ms":int(start_ms),"first_open":base,"horizons":horizons})
+        thresholds=[("4x",300),("5x",400),("10x",900),("20x",1900)]
+        summary={}
+        for m in range(1,11):
+            h=str(m); item={"minutes":m,"sample_size":len(rows_out)}
+            for name,threshold in thresholds:
+                item[name+"_peak_count"]=sum(r["horizons"][h]["peak_gain_pct"]>=threshold for r in rows_out)
+                item[name+"_close_count"]=sum(r["horizons"][h]["best_close_gain_pct"]>=threshold for r in rows_out)
+            item["any_100pct_peak_count"]=sum(r["horizons"][h]["peak_gain_pct"]>=100 for r in rows_out)
+            summary[h]=item
+        # A success in an earlier minute remains a success in later cumulative windows.
+        return {"status":"ok","definition":"Buy at first 1m candle open; cumulative maximum high within first N minutes. Close-confirmed count uses the best minute close. Candle-based theoretical screen only; not executable fills.",
+            "sample_size":len(rows_out),"excluded":excluded,"thresholds":{"4x":300,"5x":400,"10x":900,"20x":1900},
+            "summary_by_minute":summary,"per_coin":rows_out}
+    finally:
+        conn.close()
+
+
 @app.get("/research/listings/candle-status")
 async def historical_listing_candle_status():
     conn=db()
