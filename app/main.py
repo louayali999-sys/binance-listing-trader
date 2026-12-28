@@ -1227,6 +1227,44 @@ async def historical_listing_metrics():
         conn.close()
 
 
+@app.get("/research/listings/detail")
+async def historical_listing_detail(symbol: str = "APTUSDT", minutes: int = 15):
+    import math
+    symbol=symbol.upper().strip()
+    minutes=min(max(minutes,1),60)
+    conn=db()
+    try:
+        job=conn.execute("""SELECT article_code,symbol,start_time_ms,status,candle_count,error
+                            FROM research_listing_jobs WHERE symbol=? ORDER BY start_time_ms DESC LIMIT 1""",
+                         (symbol,)).fetchone()
+        if not job:
+            return {"status":"not_found","symbol":symbol}
+        code,sym,start_ms,job_status,count,error=job
+        rows=conn.execute("""SELECT open_time,open,high,low,close,volume,quote_volume,trade_count
+                             FROM research_market_candles WHERE article_code=? ORDER BY open_time LIMIT 1440""",
+                          (code,)).fetchall()
+        bars=[{"minute":i+1,"open_time_ms":int(r[0]),"open":float(r[1]),"high":float(r[2]),
+               "low":float(r[3]),"close":float(r[4]),"base_volume":float(r[5]),
+               "quote_volume":float(r[6]),"trades":int(r[7])} for i,r in enumerate(rows)]
+        peak=max(bars,key=lambda x:x["high"]) if bars else None
+        first=bars[0] if bars else None
+        first_window=bars[:minutes]
+        def gain(v):
+            return (v/first["open"]-1)*100 if first and first["open"] else None
+        return {"status":"ok","symbol":sym,"article_code":code,"listing_start_ms":int(start_ms),
+            "job_status":job_status,"stored_candles":count,"rows_returned":len(bars),"job_error":error,
+            "integrity":{"exact_1440":len(bars)==1440,
+                "starts_at_listing_open":bool(bars and bars[0]["open_time_ms"]==int(start_ms)),
+                "one_minute_contiguous":all(bars[i]["open_time_ms"]-bars[i-1]["open_time_ms"]==60000 for i in range(1,len(bars))),
+                "finite_positive_ohlc":all(all(math.isfinite(b[k]) and b[k]>0 for k in ("open","high","low","close")) for b in bars)},
+            "first_minute":first,"peak_candle":peak,
+            "peak_gain_pct":gain(peak["high"]) if peak else None,
+            "peak_close_gain_pct":gain(max((b["close"] for b in bars),default=0)) if bars else None,
+            "first_minutes":first_window}
+    finally:
+        conn.close()
+
+
 @app.get("/research/listings/candle-status")
 async def historical_listing_candle_status():
     conn=db()
