@@ -1424,13 +1424,18 @@ async def historical_listing_execution_feasibility(limit: int = 20, minutes: int
     for threshold in (100,200,300,400,900,1900):
         realistic[str(threshold)]=sum(
             1 for item in audited if item.get("trade_audit",{}).get("realistic_entry_metrics",{}).get("first_1s_vwap",{}).get("peak_gain_pct",-999)>=threshold)
+    entry_side={}
+    for size in (100,500,1000):
+        entry_side[str(size)]=sum(1 for item in audited
+            if item.get("trade_audit",{}).get("opening_activity_from_first_print",{}).get("1s",{}).get("buyer_taker_quote_usdt",0)>=size)
     status_counts={}
     for item in audited:
         status=item.get("trade_audit",{}).get("status","missing")
         status_counts[status]=status_counts.get(status,0)+1
     return {"status":"ok","audited_cohort_size":study.get("sample_size"),
         "candidate_count":len(candidates),"offset":offset,"audited_count":len(audited),"window_minutes":minutes,
-        "realistic_entry_gain_summary_pct":realistic,"exit_side_liquidity_proxy_coins_meeting_size":summary,
+        "realistic_entry_gain_summary_pct":realistic,"entry_side_liquidity_proxy_coins_meeting_size":entry_side,
+        "exit_side_liquidity_proxy_coins_meeting_size":summary,
         "trade_data_status_counts":status_counts,"results":audited,
         "methodology_warning":"Executed trade turnover at/above a target price is NOT proof that a simulated sell order of the same size would fill. AggTrades do not reveal historical order-book depth or queue position. This is a liquidity activity screen, not realized P&L."}
 
