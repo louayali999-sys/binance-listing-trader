@@ -199,6 +199,7 @@ async def monitor():
                 await scan_once(client)
                 await collect_recent_listing_candles(client)
                 await historical_listing_import_tick(client)
+                await research_candle_import_tick(client)
                 paper_tick()
             except Exception:
                 log.exception("Monitoring cycle failed; will retry")
@@ -933,7 +934,7 @@ async def historical_listing_import_tick(client):
     try:
         research_init(conn)
         qualified=conn.execute("SELECT COUNT(*) FROM research_announcements").fetchone()[0]
-        if qualified >= 100:
+        if qualified >= 200:
             return {"done":True,"saved":qualified}
         page=int(conn.execute("SELECT value FROM research_import_state WHERE key='next_page'").fetchone()[0])
     finally:
@@ -1023,8 +1024,139 @@ async def historical_listing_import_tick(client):
         research_init(conn)
         total=conn.execute("SELECT COUNT(*) FROM research_announcements").fetchone()[0]
         next_page=int(conn.execute("SELECT value FROM research_import_state WHERE key='next_page'").fetchone()[0])
-        return {"done":total>=100 or next_page>116,"saved_total":total,"saved_this_cycle":saved_now,"pages_this_cycle":processed_pages,"next_page":next_page}
+        return {"done":total>=200 or next_page>116,"saved_total":total,"saved_this_cycle":saved_now,"pages_this_cycle":processed_pages,"next_page":next_page}
     finally: conn.close()
+
+
+async def research_candle_import_tick(client):
+    import re
+    conn=db()
+    try:
+        research_init(conn)
+        conn.execute("""CREATE TABLE IF NOT EXISTS research_listing_jobs (
+          article_code TEXT PRIMARY KEY, symbol TEXT NOT NULL, start_time_ms INTEGER NOT NULL,
+          status TEXT NOT NULL, candle_count INTEGER NOT NULL DEFAULT 0,
+          error TEXT, updated_at TEXT NOT NULL
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS research_market_candles (
+          article_code TEXT NOT NULL, symbol TEXT NOT NULL, open_time INTEGER NOT NULL,
+          open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL,
+          volume REAL NOT NULL, close_time INTEGER NOT NULL, quote_volume REAL NOT NULL,
+          trade_count INTEGER NOT NULL, PRIMARY KEY(article_code, open_time)
+        )""")
+        rows=conn.execute("""SELECT article_code,title,asset_hint,body_text FROM research_announcements
+                             ORDER BY release_date_ms DESC""").fetchall()
+        for code,title,asset,body in rows:
+            if not asset or asset.upper().endswith("USD") or asset.upper() in {"USDC","USDT","BUSD","FDUSD","TUSD","USDP","DAI"}:
+                continue
+            clean=re.sub(r"\\s+"," ",(body or "").replace("\\n"," "))
+            tm=re.search(r"(20\\d{2}-\\d{2}-\\d{2})\\s+(\\d{2}:\\d{2})(?::\\d{2})?\\s*\\(UTC\\)",clean,re.I)
+            if not tm:
+                continue
+            try:
+                start_ms=int(datetime.strptime(tm.group(1)+" "+tm.group(2),"%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp()*1000)
+            except ValueError:
+                continue
+            pairs=set(re.findall(r"\\b([A-Z0-9]{2,20})/(USDT|USDC|BTC|BNB|FDUSD|TRY)\\b",clean))
+            if (asset.upper(),"USDT") not in pairs:
+                continue
+            symbol=asset.upper()+"USDT"
+            conn.execute("""INSERT OR IGNORE INTO research_listing_jobs
+                (article_code,symbol,start_time_ms,status,candle_count,error,updated_at)
+                VALUES(?,?,?,'pending',0,NULL,?)""",
+                (code,symbol,start_ms,datetime.now(timezone.utc).isoformat()))
+        conn.commit()
+        jobs=conn.execute("""SELECT article_code,symbol,start_time_ms FROM research_listing_jobs
+                             WHERE status IN ('pending','partial') ORDER BY start_time_ms DESC LIMIT 4""").fetchall()
+    finally:
+        conn.close()
+
+    for code,symbol,start_ms in jobs:
+        cursor=start_ms
+        end_ms=start_ms+24*60*60*1000
+        fetched=0
+        error=None
+        try:
+            while cursor<end_ms:
+                response=await client.get(f"{BINANCE_BASE_URL}/api/v3/klines",
+                    params={"symbol":symbol,"interval":"1m","startTime":cursor,
+                            "endTime":end_ms-1,"limit":1000},timeout=25)
+                response.raise_for_status()
+                data=response.json()
+                if not data:
+                    break
+                conn=db()
+                try:
+                    for row in data:
+                        ot=int(row[0])
+                        if ot<start_ms or ot>=end_ms:
+                            continue
+                        conn.execute("""INSERT OR IGNORE INTO research_market_candles
+                          (article_code,symbol,open_time,open,high,low,close,volume,close_time,quote_volume,trade_count)
+                          VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                          (code,symbol,ot,float(row[1]),float(row[2]),float(row[3]),float(row[4]),
+                           float(row[5]),int(row[6]),float(row[7]),int(row[8])))
+                    conn.commit()
+                finally:
+                    conn.close()
+                fetched+=len(data)
+                nxt=int(data[-1][0])+60000
+                if nxt<=cursor or len(data)<1000:
+                    break
+                cursor=nxt
+            conn=db()
+            try:
+                count=conn.execute("SELECT COUNT(*) FROM research_market_candles WHERE article_code=?",(code,)).fetchone()[0]
+                status="complete" if count>=1300 else ("partial" if count>0 else "unavailable")
+                reason=None if count else "Binance returned no historical 1m candles for this symbol/window"
+                conn.execute("""UPDATE research_listing_jobs SET status=?,candle_count=?,error=?,updated_at=?
+                                WHERE article_code=?""",
+                             (status,count,reason,datetime.now(timezone.utc).isoformat(),code))
+                conn.commit()
+            finally:
+                conn.close()
+            log.info("Historical listing candles %s: %s rows=%s",symbol,status,count)
+        except httpx.HTTPStatusError as exc:
+            error=f"Binance HTTP {exc.response.status_code}"
+            conn=db()
+            try:
+                conn.execute("""UPDATE research_listing_jobs SET status='unavailable',error=?,updated_at=?
+                                WHERE article_code=?""",(error,datetime.now(timezone.utc).isoformat(),code))
+                conn.commit()
+            finally:
+                conn.close()
+            log.warning("Historical research candles unavailable for %s: %s",symbol,error)
+        except Exception as exc:
+            log.exception("Historical research candle import failed for %s",symbol)
+            conn=db()
+            try:
+                conn.execute("""UPDATE research_listing_jobs SET error=?,updated_at=? WHERE article_code=?""",
+                             (str(exc)[:300],datetime.now(timezone.utc).isoformat(),code))
+                conn.commit()
+            finally:
+                conn.close()
+        await asyncio.sleep(0.15)
+
+
+@app.get("/research/listings/candle-status")
+async def historical_listing_candle_status():
+    conn=db()
+    try:
+        research_init(conn)
+        conn.execute("""CREATE TABLE IF NOT EXISTS research_listing_jobs (
+          article_code TEXT PRIMARY KEY, symbol TEXT NOT NULL, start_time_ms INTEGER NOT NULL,
+          status TEXT NOT NULL, candle_count INTEGER NOT NULL DEFAULT 0,
+          error TEXT, updated_at TEXT NOT NULL
+        )""")
+        counts=conn.execute("SELECT status,COUNT(*),COALESCE(SUM(candle_count),0) FROM research_listing_jobs GROUP BY status").fetchall()
+        total=conn.execute("SELECT COUNT(*),COUNT(DISTINCT article_code),MAX(open_time) FROM research_market_candles").fetchone() if conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='research_market_candles'").fetchone() else (0,0,None)
+        recent=conn.execute("""SELECT symbol,start_time_ms,status,candle_count,error,updated_at
+                               FROM research_listing_jobs ORDER BY start_time_ms DESC LIMIT 15""").fetchall()
+        return {"status":"ok","jobs_by_status":[{"status":r[0],"jobs":r[1],"candles":r[2]} for r in counts],
+                "total_candles":total[0],"listings_with_candles":total[1],"latest_candle_open_ms":total[2],
+                "recent_jobs":[{"symbol":r[0],"listing_start_ms":r[1],"status":r[2],"candles":r[3],"error":r[4],"updated_at":r[5]} for r in recent]}
+    finally:
+        conn.close()
 
 
 @app.get("/research/listings/inspect")
