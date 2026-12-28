@@ -1427,7 +1427,7 @@ async def historical_listing_execution_feasibility(limit: int = 20, minutes: int
             1 for item in audited if item.get("trade_audit",{}).get("realistic_entry_metrics",{}).get("first_1s_vwap",{}).get("peak_gain_pct",-999)>=threshold)}
     return {"status":"ok","audited_cohort_size":study.get("sample_size"),
         "candidate_count":len(candidates),"audited_count":len(audited),"window_minutes":minutes,
-        "exit_side_liquidity_proxy":summary,"realistic_entry_gain_summary":realistic,"results":audited,
+        "realistic_entry_gain_summary":realistic,"exit_side_liquidity_proxy":summary,"results":audited,
         "methodology_warning":"Executed trade turnover at/above a target price is NOT proof that a simulated sell order of the same size would fill. AggTrades do not reveal historical order-book depth or queue position. This is a liquidity activity screen, not realized P&L."}
 
 
