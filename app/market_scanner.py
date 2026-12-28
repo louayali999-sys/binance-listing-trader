@@ -1,0 +1,270 @@
+import asyncio
+import json
+import os
+import sqlite3
+import time
+from datetime import datetime, timezone
+
+import httpx
+from fastapi import APIRouter, Query
+from fastapi.responses import HTMLResponse
+
+router = APIRouter()
+DB_PATH = os.getenv("DB_PATH", "/data/listings.db")
+BASE_URL = os.getenv("BINANCE_BASE_URL", "https://data-api.binance.vision")
+UNIVERSE_LIMIT = max(20, min(120, int(os.getenv("EXPLOSION_UNIVERSE_LIMIT", "60"))))
+MIN_QUOTE_VOLUME = float(os.getenv("EXPLOSION_MIN_QUOTE_VOLUME", "5000000"))
+SCAN_GUARD = asyncio.Lock()
+LAST_SCAN_MONO = 0.0
+
+
+def _db():
+    conn = sqlite3.connect(DB_PATH, timeout=20)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=20000")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS market_scanner_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scanned_at_ms INTEGER NOT NULL,
+            markets_considered INTEGER NOT NULL,
+            markets_analyzed INTEGER NOT NULL,
+            signal_count INTEGER NOT NULL,
+            errors INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS market_scanner_signals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL,
+            strategy TEXT NOT NULL,
+            candle_time_ms INTEGER NOT NULL,
+            detected_at_ms INTEGER NOT NULL,
+            reference_price REAL NOT NULL,
+            score REAL NOT NULL,
+            compression_pct REAL,
+            volume_ratio REAL,
+            move_3m_pct REAL,
+            spread_pct REAL,
+            resistance REAL,
+            payload_json TEXT NOT NULL,
+            UNIQUE(symbol, strategy, candle_time_ms)
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_market_scanner_signals_time ON market_scanner_signals(detected_at_ms DESC)")
+    conn.commit()
+    return conn
+
+
+def _now_ms():
+    return int(time.time() * 1000)
+
+
+def _analyze(symbol, ticker, rows, now_ms):
+    # Binance kline rows: open time, OHLC, base volume, close time, quote volume, trades...
+    candles = [r for r in rows if int(r[6]) < now_ms]
+    if len(candles) < 25:
+        return []
+    c = candles[-1]
+    history = candles[-21:-1]
+    recent3 = candles[-3:]
+    if len(history) != 20:
+        return []
+    close = float(c[4])
+    opn = float(c[1])
+    high = float(c[2])
+    low = float(c[3])
+    if min(close, opn, high, low) <= 0:
+        return []
+    prior_high = max(float(x[2]) for x in history)
+    prior_low = min(float(x[3]) for x in history)
+    mean_price = sum(float(x[4]) for x in history) / len(history)
+    compression = ((prior_high - prior_low) / mean_price) * 100 if mean_price else 999
+    base_vol = sum(float(x[7]) for x in history) / len(history)
+    recent_vol = sum(float(x[7]) for x in recent3) / max(1, len(recent3))
+    volume_ratio = recent_vol / base_vol if base_vol > 0 else 0
+    move3 = (close / float(candles[-4][4]) - 1) * 100 if float(candles[-4][4]) > 0 else 0
+    bid = float(ticker.get("bidPrice") or 0)
+    ask = float(ticker.get("askPrice") or 0)
+    mid = (bid + ask) / 2 if bid > 0 and ask > 0 else 0
+    spread = ((ask - bid) / mid) * 100 if mid > 0 and ask >= bid else 999
+    candle_time = int(c[0])
+    breakout = close > prior_high * 1.001 and close > opn
+    # A retest is only recognized if a prior candle broke resistance and the latest
+    # closed candle revisited that level but closed back above it.
+    prior_window = candles[-9:-1]
+    retest_level = max(float(x[2]) for x in candles[-29:-9]) if len(candles) >= 29 else prior_high
+    prior_break = any(float(x[4]) > retest_level * 1.001 for x in prior_window[:-2])
+    retest = prior_break and low <= retest_level * 1.008 and close >= retest_level * 1.001 and close > opn
+    avg20 = sum(float(x[4]) for x in candles[-20:]) / 20
+    last3_green = sum(1 for x in recent3 if float(x[4]) > float(x[1]))
+    momentum = move3 >= 2.5 and volume_ratio >= 1.5 and close > avg20 and last3_green >= 2
+    # Reject very wide markets and extreme single-candle spikes.
+    candle_move = (close / opn - 1) * 100 if opn else 999
+    if spread > 0.40 or candle_move > 12 or float(ticker.get("quoteVolume") or 0) < MIN_QUOTE_VOLUME:
+        return []
+    found = []
+    if breakout and compression <= 7.0 and volume_ratio >= 1.8 and move3 >= 0.8:
+        score = min(100, 45 + max(0, 7-compression)*3 + min(volume_ratio, 5)*7 + min(move3, 8)*1.5 - spread*10)
+        found.append(("CONSOLIDATION_BREAKOUT", score, prior_high))
+    if retest and volume_ratio >= 1.05 and spread <= 0.30:
+        score = min(100, 52 + min(volume_ratio, 4)*7 + min(max(move3, 0), 6)*2 - spread*10)
+        found.append(("BREAKOUT_RETEST", score, retest_level))
+    if momentum and spread <= 0.30 and candle_move <= 8:
+        score = min(100, 40 + min(volume_ratio, 5)*8 + min(move3, 8)*2 - spread*10)
+        found.append(("MOMENTUM_CONTINUATION", score, prior_high))
+    result = []
+    for strategy, score, resistance in found:
+        result.append({
+            "symbol": symbol, "strategy": strategy, "candle_time_ms": candle_time,
+            "reference_price": close, "score": round(score, 2),
+            "compression_pct": round(compression, 3), "volume_ratio": round(volume_ratio, 3),
+            "move_3m_pct": round(move3, 3), "spread_pct": round(spread, 4),
+            "resistance": resistance,
+            "quote_volume_24h": float(ticker.get("quoteVolume") or 0),
+            "candle_move_pct": round(candle_move, 3),
+        })
+    return result
+
+
+async def market_scanner_tick(force=False):
+    global LAST_SCAN_MONO
+    if SCAN_GUARD.locked():
+        return {"status": "busy"}
+    async with SCAN_GUARD:
+        now_mono = time.monotonic()
+        if not force and now_mono - LAST_SCAN_MONO < 50:
+            return {"status": "throttled"}
+        LAST_SCAN_MONO = now_mono
+        now_ms = _now_ms()
+        analyzed = 0
+        errors = 0
+        signals = []
+        headers = {"User-Agent": "MarketExplosionsScanner/1.0"}
+        timeout = httpx.Timeout(12.0, connect=5.0)
+        async with httpx.AsyncClient(headers=headers, timeout=timeout) as client:
+            try:
+                response = await client.get(f"{BASE_URL}/api/v3/ticker/24hr")
+                response.raise_for_status()
+                tickers = response.json()
+            except Exception as exc:
+                return {"status": "error", "message": str(exc)[:250]}
+            eligible = []
+            excluded_suffixes = ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT")
+            for t in tickers:
+                symbol = t.get("symbol", "")
+                if not symbol.endswith("USDT") or symbol.endswith(excluded_suffixes):
+                    continue
+                if float(t.get("quoteVolume") or 0) < MIN_QUOTE_VOLUME:
+                    continue
+                eligible.append(t)
+            eligible.sort(key=lambda x: float(x.get("quoteVolume") or 0), reverse=True)
+            universe = eligible[:UNIVERSE_LIMIT]
+            semaphore = asyncio.Semaphore(8)
+
+            async def get_one(ticker):
+                async with semaphore:
+                    try:
+                        r = await client.get(f"{BASE_URL}/api/v3/klines",
+                            params={"symbol": ticker["symbol"], "interval": "1m", "limit": 35})
+                        r.raise_for_status()
+                        return ticker, r.json(), None
+                    except Exception as exc:
+                        return ticker, [], str(exc)[:160]
+
+            results = await asyncio.gather(*(get_one(t) for t in universe))
+            for ticker, rows, error in results:
+                if error:
+                    errors += 1
+                    continue
+                try:
+                    found = _analyze(ticker["symbol"], ticker, rows, now_ms)
+                    analyzed += 1
+                    signals.extend(found)
+                except Exception:
+                    errors += 1
+        conn = _db()
+        try:
+            for s in signals:
+                payload = json.dumps(s, separators=(",", ":"))
+                conn.execute("""
+                    INSERT OR IGNORE INTO market_scanner_signals
+                    (symbol,strategy,candle_time_ms,detected_at_ms,reference_price,score,
+                     compression_pct,volume_ratio,move_3m_pct,spread_pct,resistance,payload_json)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                """, (s["symbol"], s["strategy"], s["candle_time_ms"], now_ms,
+                      s["reference_price"], s["score"], s["compression_pct"],
+                      s["volume_ratio"], s["move_3m_pct"], s["spread_pct"],
+                      s["resistance"], payload))
+            conn.execute("""INSERT INTO market_scanner_runs
+                (scanned_at_ms,markets_considered,markets_analyzed,signal_count,errors)
+                VALUES(?,?,?,?,?)""", (now_ms, len(universe), analyzed, len(signals), errors))
+            conn.commit()
+        finally:
+            conn.close()
+        return {"status": "ok", "scanned_at_ms": now_ms, "markets_considered": len(universe),
+                "markets_analyzed": analyzed, "signal_count": len(signals), "errors": errors}
+
+
+@router.get("/market-scanner/status")
+async def market_scanner_status():
+    conn = _db()
+    try:
+        run = conn.execute("SELECT * FROM market_scanner_runs ORDER BY id DESC LIMIT 1").fetchone()
+        counts = conn.execute("""SELECT strategy,COUNT(*) AS n FROM market_scanner_signals
+            WHERE detected_at_ms >= ? GROUP BY strategy""", (_now_ms()-86400000,)).fetchall()
+        total = conn.execute("SELECT COUNT(*) FROM market_scanner_signals").fetchone()[0]
+        return {"status": "ok", "universe_limit": UNIVERSE_LIMIT, "minimum_24h_quote_volume": MIN_QUOTE_VOLUME,
+                "signals_total": total, "signals_24h_by_strategy": {r["strategy"]: r["n"] for r in counts},
+                "last_run": dict(run) if run else None}
+    finally:
+        conn.close()
+
+
+@router.get("/market-scanner/signals")
+async def market_scanner_signals(limit: int = Query(50, ge=1, le=200), hours: int = Query(24, ge=1, le=720)):
+    conn = _db()
+    try:
+        rows = conn.execute("""SELECT * FROM market_scanner_signals
+            WHERE detected_at_ms >= ? ORDER BY score DESC, detected_at_ms DESC LIMIT ?""",
+            (_now_ms()-hours*3600000, limit)).fetchall()
+        return {"status": "ok", "count": len(rows), "hours": hours,
+                "signals": [dict(r) | {"payload": json.loads(r["payload_json"])} for r in rows]}
+    finally:
+        conn.close()
+
+
+@router.get("/market-scanner/report", response_class=HTMLResponse)
+async def market_scanner_report():
+    status = await market_scanner_status()
+    rows = await market_scanner_signals(limit=60, hours=24)
+    html = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="45">
+<title>ماسح فرص الانفجار السعري</title><style>
+body{margin:0;padding:20px;background:#0b1220;color:#edf3fb;font:14px/1.8 Arial,sans-serif}
+main{max-width:1250px;margin:auto}.card{background:#121c2d;border:1px solid #24334a;border-radius:12px;padding:16px;margin:14px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}.n{font-size:26px;font-weight:bold}
+.muted{color:#91a2bb;font-size:12px}.warn{background:#2b2417;border:1px solid #6a5428;padding:13px;border-radius:10px;margin:14px 0}
+.scroll{overflow:auto}table{border-collapse:collapse;width:100%;min-width:950px}th,td{padding:11px;border-bottom:1px solid #24334a;text-align:right;white-space:nowrap}
+th{color:#91a2bb;background:#17263a}a{color:#7cb7ff}.tag{border:1px solid #344154;border-radius:20px;padding:3px 8px}
+</style></head><body><main><h1>ماسح فرص الانفجار السعري</h1>
+<p class="muted">Binance Spot USDT · رصد آلي · محاكاة ومراقبة فقط</p>
+<div class="grid">
+<div class="card"><div class="muted">الأسواق المفحوصة بكل دورة</div><div class="n">"""+str(status["universe_limit"])+"""</div></div>
+<div class="card"><div class="muted">إشارات محفوظة خلال 24 ساعة</div><div class="n">"""+str(sum(status["signals_24h_by_strategy"].values()))+"""</div></div>
+<div class="card"><div class="muted">إجمالي الإشارات المسجلة</div><div class="n">"""+str(status["signals_total"])+"""</div></div>
+<div class="card"><div class="muted">آخر دورة فحص</div><div class="n" style="font-size:15px">"""+(datetime.fromtimestamp(status["last_run"]["scanned_at_ms"]/1000,timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if status["last_run"] else "لم تبدأ بعد")+"""</div></div>
+</div>
+<div class="warn"><b>مهم:</b> هذه إشارات مراقبة أولية وليست توصيات شراء أو نتائج ربحية. يفحص النظام أعلى الأسواق سيولةً، ولا يغطي كل أزواج Binance في هذه المرحلة. لا توجد أوامر حقيقية ولا تداول تلقائي. يجب اختبار الإشارات وقياس نتائجها بعد الرسوم والانزلاق قبل اعتمادها.</div>
+<div class="card"><h2>أنواع الإشارات</h2>
+<p><b>الانفجار بعد التجميع:</b> نطاق سعري ضيق نسبياً، اختراق بإغلاق شمعة، وارتفاع حجم التداول.</p>
+<p><b>الاختراق وإعادة الاختبار:</b> اختراق سابق ثم عودة لاختبار المقاومة مع إغلاق فوقها.</p>
+<p><b>استمرار الزخم:</b> صعود متتابع مدعوم بحجم تداول أعلى من المعتاد.</p>
+<p class="muted">درجة الإشارة ترتيب داخلي للمقارنة وليست احتمال نجاح أو نسبة ربح.</p></div>
+<div class="card"><h2>أحدث الإشارات الأعلى تقييماً خلال 24 ساعة</h2><div class="scroll"><table><thead><tr>
+<th>العملة</th><th>الاستراتيجية</th><th>درجة الرصد</th><th>السعر المرجعي</th><th>حجم التداول / المعتاد</th><th>تغير 3 دقائق</th><th>نطاق التجميع</th><th>السبريد</th><th>وقت الإشارة UTC</th>
+</tr></thead><tbody>"""+("".join(
+"<tr><td><b>"+str(x["symbol"])+"</b></td><td><span class='tag'>"+str(x["strategy"])+"</span></td><td>"+str(round(x["score"],1))+"</td><td>"+format(x["reference_price"],".8g")+"</td><td>"+str(x["volume_ratio"])+"x</td><td>"+str(x["move_3m_pct"])+"%</td><td>"+str(x["compression_pct"])+"%</td><td>"+str(x["spread_pct"])+"%</td><td>"+datetime.fromtimestamp(x["detected_at_ms"]/1000,timezone.utc).strftime("%m-%d %H:%M:%S")+"</td></tr>"
+for x in rows["signals"]) or "<tr><td colspan='9'>لم تظهر إشارات مطابقة للشروط بعد. هذا طبيعي؛ لا نريد إجبار النظام على إصدار فرص ضعيفة.</td></tr>")+"""</tbody></table></div></div>
+<p class="muted"><a href="/market-scanner/status">بيانات الحالة</a> · <a href="/market-scanner/signals">سجل الإشارات</a> · <a href="/">الداشبورد الرئيسي</a></p>
+</main></body></html>"""
+    return HTMLResponse(html)
