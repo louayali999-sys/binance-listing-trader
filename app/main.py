@@ -1433,9 +1433,13 @@ async def historical_listing_execution_report(limit: int = 20, minutes: int = 10
         for target in ("4x","5x","10x","20x"):
             amount=turnover.get(target,{}).get("quote_notional_usdt")
             vals.append("{:,.0f} USDT".format(amount) if isinstance(amount,(int,float)) else "غير متاح")
-        rows.append("<tr><td>{}</td><td>{:.1f}%</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+        first=audit.get("first_executed_trade",{})
+        opening=audit.get("opening_activity_from_first_print",{}).get("1s",{})
+        entry=audit.get("realistic_entry_metrics",{}).get("first_1s_vwap",{})
+        rows.append("<tr><td>{}</td><td>{:.1f}%</td><td>{}</td><td>{}</td><td>{:.6f}</td><td>{:.4f}</td><td>{:.1f}%</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
             item["symbol"],item["peak_gain_pct"],item.get("peak_minute") or "—",
-            audit.get("aggregate_trades_returned","—"),vals[0],vals[1],vals[2],vals[3]))
+            audit.get("aggregate_trades_returned","—"),first.get("price",0),opening.get("vwap",0) or 0,
+            entry.get("peak_gain_pct",0) or 0,vals[0],vals[1],vals[2],vals[3]))
     html="""<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <title>اختبار قابلية تنفيذ الأرباح</title><style>body{font-family:Arial;background:#10151f;color:#edf2f7;padding:22px;margin:0}
     main{max-width:1250px;margin:auto}p{line-height:1.8;color:#c4cedb}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}
@@ -1443,12 +1447,12 @@ async def historical_listing_execution_report(limit: int = 20, minutes: int = 10
     table{border-collapse:collapse;width:100%;min-width:1050px;background:#1b2635}th,td{padding:11px;border-bottom:1px solid #344154;text-align:right}
     th{background:#26364b}a{color:#8dc5ff}.warning{background:#352a1e;padding:14px;border-radius:10px}</style></head><body><main>
     <h1>هل يمكن تنفيذ الأرباح فعلياً؟</h1>
-    <p>فحصنا أعلى العملات أداءً ضمن العينة المدققة، وجمعنا الصفقات المنفذة فعلياً في أول """+str(minutes)+""" دقائق. الجدول يعرض قيمة التداول التي حدثت عند السعر المستهدف أو أعلى منه.</p>
+    <p>فحصنا أعلى العملات أداءً ضمن العينة المدققة، وجمعنا الصفقات المنفذة فعلياً في أول """+str(minutes)+""" دقائق. أضفنا سعر أول صفقة ومتوسط أول ثانية كي لا نعتمد على طبعة سعر صغيرة قد لا تسمح بشراء كمية مفيدة.</p>
     <div class="cards"><div class="card"><div>حجم العينة المدققة</div><div class="n">"""+str(data.get("audited_cohort_size",0))+"""</div></div>
     <div class="card"><div>عملات تم فحص تداولاتها</div><div class="n">"""+str(data.get("audited_count",0))+"""</div></div>
     <div class="card"><div>نافذة التداول</div><div class="n">"""+str(minutes)+""" دقائق</div></div></div>
     <div class="warning"><b>تنبيه أساسي:</b> قيمة التداول عند السعر المستهدف ليست سيولة مضمونة لبيع طلبك. هذه الصفقات قد تكون مشتريات أو مبيعات لأطراف أخرى، ولا تكشف عمق دفتر الأوامر التاريخي أو ترتيب طلبك في الطابور. لذلك لا نعتبرها ربحاً قابلاً للتحقيق.</div>
-    <div class="wrap"><table><thead><tr><th>العملة</th><th>أقصى ارتفاع نظري</th><th>دقيقة القمة</th><th>عدد الصفقات المجمعة</th><th>تداول 4x+</th><th>تداول 5x+</th><th>تداول 10x+</th><th>تداول 20x+</th></tr></thead><tbody>"""+ "".join(rows)+"""</tbody></table></div>
+    <div class="wrap"><table><thead><tr><th>العملة</th><th>أقصى ارتفاع نظري من أول سعر</th><th>دقيقة القمة</th><th>عدد الصفقات</th><th>أول صفقة (USDT)</th><th>متوسط أول ثانية</th><th>ارتفاع القمة من متوسط أول ثانية</th><th>تداول 4x+</th><th>تداول 5x+</th><th>تداول 10x+</th><th>تداول 20x+</th></tr></thead><tbody>"""+ "".join(rows)+"""</tbody></table></div>
     <p><a href="/research/listings/first10-report">دراسة أول 10 دقائق</a> · <a href="/research/listings/cohort-report">تدقيق العملات</a> · <a href="/">الداشبورد</a></p>
     </main></body></html>"""
     return HTMLResponse(html)
