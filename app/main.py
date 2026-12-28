@@ -1325,7 +1325,7 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
                                 if ts>100_000_000_000_000:
                                     ts//=1000
                                 if start_ms<=ts<end_ms:
-                                    data.append({"a":int(row[0]),"p":row[1],"q":row[2],"T":ts})
+                                    data.append({"a":int(row[0]),"p":row[1],"q":row[2],"T":ts,"m":row[6].strip().lower()=="true"})
                 archive_used=True
     if not data:
         return {"status":"no_trade_data","symbol":symbol,"start_ms":start_ms,"end_ms":end_ms,
@@ -1343,6 +1343,8 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
         qty=sum(float(x["q"]) for x in window)
         opening_activity[str(seconds)+"s"]={"trade_count":len(window),"quote_notional_usdt":q,
             "base_quantity":qty,"vwap":q/qty if qty else None,
+            "buyer_taker_quote_usdt":sum(float(x["p"])*float(x["q"]) for x in window if not x.get("m",False)),
+            "seller_taker_quote_usdt":sum(float(x["p"])*float(x["q"]) for x in window if x.get("m",False)),
             "last_trade_price":float(window[-1]["p"]) if window else None}
     near=[x for x in data if float(x["p"])>=peak*0.99]
     peak_qty=sum(float(x["q"]) for x in peak_trades)
@@ -1364,8 +1366,11 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
             target=first_open*multiple
             at_or_above=[x for x in data if float(x["p"])>=target]
             quote=sum(float(x["p"])*float(x["q"]) for x in at_or_above)
+            buyer_taker_quote=sum(float(x["p"])*float(x["q"]) for x in at_or_above if not x.get("m",False))
+            seller_taker_quote=sum(float(x["p"])*float(x["q"]) for x in at_or_above if x.get("m",False))
             target_turnover[str(multiple)+"x"]={"target_price":target,"aggregate_trade_count":len(at_or_above),
                 "base_quantity":sum(float(x["q"]) for x in at_or_above),"quote_notional_usdt":quote,
+                "buyer_taker_quote_usdt":buyer_taker_quote,"seller_taker_quote_usdt":seller_taker_quote,
                 "coverage_of_100":quote/100,"coverage_of_500":quote/500,"coverage_of_1000":quote/1000}
     return {"status":"ok","symbol":symbol,"window_minutes":minutes,"first_candle_open":first_open,
         "start_ms":start_ms,"end_ms":end_ms,"aggregate_trades_returned":len(data),
@@ -1411,14 +1416,18 @@ async def historical_listing_execution_feasibility(limit: int = 20, minutes: int
     for size in (100,500,1000):
         summary[str(size)]={}
         for multiple in ("4x","5x","10x","20x"):
-            count=0
+            exit_count=0
             for item in audited:
-                amount=item.get("trade_audit",{}).get("target_turnover_at_or_above_price",{}).get(multiple,{}).get("quote_notional_usdt",0)
-                if amount>=size: count+=1
-            summary[str(size)][multiple]=count
+                amount=item.get("trade_audit",{}).get("target_turnover_at_or_above_price",{}).get(multiple,{}).get("seller_taker_quote_usdt",0)
+                if amount>=size: exit_count+=1
+            summary[str(size)][multiple]={"coins_with_seller_taker_turnover_at_target_ge_order_size":exit_count}
+    realistic={}
+    for threshold in (100,200,300,400,900,1900):
+        realistic[str(threshold)]={"coins_with_first_second_vwap_to_peak_gain_at_least_pct":sum(
+            1 for item in audited if item.get("trade_audit",{}).get("realistic_entry_metrics",{}).get("first_1s_vwap",{}).get("peak_gain_pct",-999)>=threshold)}
     return {"status":"ok","audited_cohort_size":study.get("sample_size"),
         "candidate_count":len(candidates),"audited_count":len(audited),"window_minutes":minutes,
-        "summary":summary,"results":audited,
+        "exit_side_liquidity_proxy":summary,"realistic_entry_gain_summary":realistic,"results":audited,
         "methodology_warning":"Executed trade turnover at/above a target price is NOT proof that a simulated sell order of the same size would fill. AggTrades do not reveal historical order-book depth or queue position. This is a liquidity activity screen, not realized P&L."}
 
 
