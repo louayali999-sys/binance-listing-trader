@@ -1049,15 +1049,15 @@ async def research_candle_import_tick(client):
         for code,title,asset,body in rows:
             if not asset or asset.upper().endswith("USD") or asset.upper() in {"USDC","USDT","BUSD","FDUSD","TUSD","USDP","DAI"}:
                 continue
-            clean=re.sub(r"\\s+"," ",(body or "").replace("\\n"," "))
-            tm=re.search(r"(20\\d{2}-\\d{2}-\\d{2})\\s+(\\d{2}:\\d{2})(?::\\d{2})?\\s*\\(UTC\\)",clean,re.I)
+            clean=re.sub(r"\s+"," ",(body or "").replace("\\n"," "))
+            tm=re.search(r"(20\d{2}-\d{2}-\d{2})\s+(\d{2}:\d{2})(?::\d{2})?\s*\(UTC\)",clean,re.I)
             if not tm:
                 continue
             try:
                 start_ms=int(datetime.strptime(tm.group(1)+" "+tm.group(2),"%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp()*1000)
             except ValueError:
                 continue
-            pairs=set(re.findall(r"\\b([A-Z0-9]{2,20})/(USDT|USDC|BTC|BNB|FDUSD|TRY)\\b",clean))
+            pairs=set(re.findall(r"\b([A-Z0-9]{2,20})/(USDT|USDC|BTC|BNB|FDUSD|TRY)\b",clean))
             if (asset.upper(),"USDT") not in pairs:
                 continue
             symbol=asset.upper()+"USDT"
