@@ -1347,7 +1347,7 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
 
 
 @app.get("/research/listings/first10-study")
-async def historical_first10_study():
+async def historical_first10_study(minute: int = 0):
     import math, statistics
     conn=db()
     try:
@@ -1389,7 +1389,7 @@ async def historical_first10_study():
         # A success in an earlier minute remains a success in later cumulative windows.
         return {"status":"ok","definition":"Buy at first 1m candle open; cumulative maximum high within first N minutes. Close-confirmed count uses the best minute close. Candle-based theoretical screen only; not executable fills.",
             "sample_size":len(rows_out),"excluded":excluded,"thresholds":{"4x":300,"5x":400,"10x":900,"20x":1900},
-            "summary_by_minute":summary,"per_coin":rows_out}
+            "summary":summary.get(str(minute)) if 1<=minute<=10 else summary,"summary_by_minute":summary if minute==0 else None,"per_coin":rows_out if minute==0 else None}
     finally:
         conn.close()
 
