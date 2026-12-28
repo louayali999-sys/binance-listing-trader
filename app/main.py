@@ -1048,6 +1048,44 @@ async def historical_listing_research_inspect(limit: int = 20):
         conn.close()
 
 
+@app.get("/research/listings/audit")
+async def historical_listing_research_audit():
+    import re
+    conn = db()
+    try:
+        research_init(conn)
+        rows = conn.execute(
+            """SELECT title, release_date_ms, page_no, asset_hint, body_text, pairs_json
+               FROM research_announcements ORDER BY release_date_ms DESC"""
+        ).fetchall()
+        audited=[]
+        for title, released, page_no, asset, body, pairs in rows:
+            body=body or ""
+            tm=re.search(r"(20\\d{2}-\\d{2}-\\d{2})\\s+(\\d{2}:\\d{2})(?::\\d{2})?\\s*\\(UTC\\)",body,re.I)
+            start_ms=None
+            if tm:
+                try:
+                    start_ms=int(datetime.strptime(tm.group(1)+" "+tm.group(2),"%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp()*1000)
+                except ValueError:
+                    pass
+            pair_list=sorted(set(re.findall(r"\\b([A-Z0-9]{2,20})/(USDT|USDC|BTC|BNB|FDUSD|TRY)\\b",body)))
+            stable=bool(asset and (asset.upper().endswith("USD") or asset.upper() in {"USDC","USDT","BUSD","FDUSD","TUSD","USDP","DAI"}))
+            non_listing=any(x in title.lower() for x in ("will list and open trading","will list")) is False
+            eligible=bool(asset and start_ms and pair_list and not stable and not non_listing)
+            audited.append({"title":title,"asset":asset,"start_time_ms":start_ms,
+                "pairs":[a+"/"+b for a,b in pair_list],"eligible":eligible,
+                "reason":"ready_for_klines" if eligible else ("stablecoin_or_usd_product" if stable else ("missing_open_time" if not start_ms else ("missing_spot_pair" if not pair_list else "needs_review"))),
+                "release_date_ms":released,"page":page_no})
+        ready=[x for x in audited if x["eligible"]]
+        return {"status":"ok","announcement_count":len(audited),"eligible_with_time_and_pair":len(ready),
+            "missing_open_time":sum(x["reason"]=="missing_open_time" for x in audited),
+            "missing_spot_pair":sum(x["reason"]=="missing_spot_pair" for x in audited),
+            "excluded_stablecoin_or_usd":sum(x["reason"]=="stablecoin_or_usd_product" for x in audited),
+            "latest_eligible":ready[:30],"latest_review":audited[:10]}
+    finally:
+        conn.close()
+
+
 @app.get("/research/listings/status")
 async def historical_listing_research_status():
     conn=db()
