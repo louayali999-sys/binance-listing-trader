@@ -1272,16 +1272,18 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
     # traded near that high; it does not imply that a large order could fill there.
     import math
     symbol=symbol.upper().strip()
-    minutes=min(max(minutes,1),5)
+    minutes=min(max(minutes,1),10)
     conn=db()
     try:
-        job=conn.execute("""SELECT symbol,start_time_ms FROM research_listing_jobs
-                            WHERE symbol=? ORDER BY start_time_ms DESC LIMIT 1""",(symbol,)).fetchone()
+        job=conn.execute("""SELECT j.symbol,j.start_time_ms,c.open
+                            FROM research_listing_jobs j
+                            LEFT JOIN research_market_candles c ON c.article_code=j.article_code AND c.open_time=j.start_time_ms
+                            WHERE j.symbol=? ORDER BY j.start_time_ms DESC LIMIT 1""",(symbol,)).fetchone()
     finally:
         conn.close()
     if not job:
         return {"status":"not_found","symbol":symbol}
-    start_ms=int(job[1]); end_ms=start_ms+minutes*60000
+    start_ms=int(job[1]); first_open=float(job[2]) if job[2] is not None else None; end_ms=start_ms+minutes*60000
     async with httpx.AsyncClient() as client:
         params={"symbol":symbol,"startTime":start_ms,"endTime":end_ms-1,"limit":1000}
         data=[]; pages=0; next_id=None
@@ -1320,6 +1322,8 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
                                 if len(row)<8 or not row[0].isdigit():
                                     continue
                                 ts=int(row[5])
+                                if ts>100_000_000_000_000:
+                                    ts//=1000
                                 if start_ms<=ts<end_ms:
                                     data.append({"a":int(row[0]),"p":row[1],"q":row[2],"T":ts})
                 archive_used=True
@@ -1334,7 +1338,17 @@ async def historical_listing_trade_audit(symbol: str = "APTUSDT", minutes: int =
     near_qty=sum(float(x["q"]) for x in near)
     near_quote=sum(float(x["p"])*float(x["q"]) for x in near)
     notionals=[float(x["p"])*float(x["q"]) for x in data]
-    return {"status":"ok","symbol":symbol,"window_minutes":minutes,"start_ms":start_ms,
+    target_turnover={}
+    if first_open and first_open>0:
+        for multiple in (2,4,5,10,20):
+            target=first_open*multiple
+            at_or_above=[x for x in data if float(x["p"])>=target]
+            quote=sum(float(x["p"])*float(x["q"]) for x in at_or_above)
+            target_turnover[str(multiple)+"x"]={"target_price":target,"aggregate_trade_count":len(at_or_above),
+                "base_quantity":sum(float(x["q"]) for x in at_or_above),"quote_notional_usdt":quote,
+                "coverage_of_100":quote/100,"coverage_of_500":quote/500,"coverage_of_1000":quote/1000}
+    return {"status":"ok","symbol":symbol,"window_minutes":minutes,"first_candle_open":first_open,
+        "target_turnover_at_or_above_price":target_turnover,"start_ms":start_ms,
         "end_ms":end_ms,"aggregate_trades_returned":len(data),"pages_fetched":pages,"official_daily_archive_used":archive_used,
         "archive_scan_complete":archive_used,
         "last_trade_timestamp_ms":max(int(x["T"]) for x in data),
