@@ -1440,15 +1440,16 @@ async def historical_listing_execution_report(limit: int = 20, minutes: int = 10
         turnover=audit.get("target_turnover_at_or_above_price",{})
         vals=[]
         for target in ("4x","5x","10x","20x"):
-            amount=turnover.get(target,{}).get("quote_notional_usdt")
+            amount=turnover.get(target,{}).get("seller_taker_quote_usdt")
             vals.append("{:,.0f} USDT".format(amount) if isinstance(amount,(int,float)) else "غير متاح")
         first=audit.get("first_executed_trade",{})
         opening=audit.get("opening_activity_from_first_print",{}).get("1s",{})
         entry=audit.get("realistic_entry_metrics",{}).get("first_1s_vwap",{})
-        rows.append("<tr><td>{}</td><td>{:.1f}%</td><td>{}</td><td>{}</td><td>{:.6f}</td><td>{:.4f}</td><td>{:.1f}%</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+        rows.append("<tr><td>{}</td><td>{:.1f}%</td><td>{}</td><td>{}</td><td>{:.6f}</td><td>{:.4f}</td><td>{:,.0f} USDT</td><td>{:.1f}%</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
             item["symbol"],item["peak_gain_pct"],item.get("peak_minute") or "—",
             audit.get("aggregate_trades_returned","—"),first.get("price",0),opening.get("vwap",0) or 0,
-            entry.get("peak_gain_pct",0) or 0,vals[0],vals[1],vals[2],vals[3]))
+            opening.get("buyer_taker_quote_usdt",0),entry.get("peak_gain_pct",0) or 0,
+            vals[0],vals[1],vals[2],vals[3]))
     html="""<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <title>اختبار قابلية تنفيذ الأرباح</title><style>body{font-family:Arial;background:#10151f;color:#edf2f7;padding:22px;margin:0}
     main{max-width:1250px;margin:auto}p{line-height:1.8;color:#c4cedb}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}
@@ -1460,8 +1461,8 @@ async def historical_listing_execution_report(limit: int = 20, minutes: int = 10
     <div class="cards"><div class="card"><div>حجم العينة المدققة</div><div class="n">"""+str(data.get("audited_cohort_size",0))+"""</div></div>
     <div class="card"><div>عملات تم فحص تداولاتها</div><div class="n">"""+str(data.get("audited_count",0))+"""</div></div>
     <div class="card"><div>نافذة التداول</div><div class="n">"""+str(minutes)+""" دقائق</div></div></div>
-    <div class="warning"><b>تنبيه أساسي:</b> قيمة التداول عند السعر المستهدف ليست سيولة مضمونة لبيع طلبك. هذه الصفقات قد تكون مشتريات أو مبيعات لأطراف أخرى، ولا تكشف عمق دفتر الأوامر التاريخي أو ترتيب طلبك في الطابور. لذلك لا نعتبرها ربحاً قابلاً للتحقيق.</div>
-    <div class="wrap"><table><thead><tr><th>العملة</th><th>أقصى ارتفاع نظري من أول سعر</th><th>دقيقة القمة</th><th>عدد الصفقات</th><th>أول صفقة (USDT)</th><th>متوسط أول ثانية</th><th>ارتفاع القمة من متوسط أول ثانية</th><th>تداول 4x+</th><th>تداول 5x+</th><th>تداول 10x+</th><th>تداول 20x+</th></tr></thead><tbody>"""+ "".join(rows)+"""</tbody></table></div>
+    <div class="warning"><b>تنبيه أساسي:</b> «البيع المنفذ» هنا هو قيمة الصفقات التي كان فيها البائع هو الطرف المبادر عند السعر المستهدف أو أعلى؛ وهو مؤشر تاريخي على نشاط المشترين كطرف مقابل، وليس ضماناً لملء طلبك. سجل الصفقات لا يكشف عمق دفتر الأوامر أو ترتيب طلبك، لذلك لا نعتبره ربحاً مضموناً.</div>
+    <div class="wrap"><table><thead><tr><th>العملة</th><th>أقصى ارتفاع نظري من أول سعر</th><th>دقيقة القمة</th><th>عدد الصفقات</th><th>أول صفقة (USDT)</th><th>متوسط أول ثانية</th><th>شراء منفذ أول ثانية</th><th>ارتفاع القمة من متوسط أول ثانية</th><th>بيع منفذ عند 4x+</th><th>بيع منفذ عند 5x+</th><th>بيع منفذ عند 10x+</th><th>بيع منفذ عند 20x+</th></tr></thead><tbody>"""+ "".join(rows)+"""</tbody></table></div>
     <p><a href="/research/listings/first10-report">دراسة أول 10 دقائق</a> · <a href="/research/listings/cohort-report">تدقيق العملات</a> · <a href="/">الداشبورد</a></p>
     </main></body></html>"""
     return HTMLResponse(html)
