@@ -415,6 +415,86 @@ async def market_scanner_performance(limit: int = Query(100, ge=1, le=500)):
         conn.close()
 
 
+
+@router.get("/market-scanner/4h-trade-simulation", response_class=HTMLResponse)
+async def market_scanner_4h_trade_simulation():
+    """Simple conservative 4h paper replay: +10% target, -4% stop, then time exit."""
+    conn = _db()
+    try:
+        rows = conn.execute("""
+            SELECT signal_id,symbol,strategy,entry_time_ms,entry_price,outcomes_json
+            FROM market_signal_outcomes
+            WHERE entry_price IS NOT NULL
+            ORDER BY signal_candle_ms DESC
+        """).fetchall()
+    finally:
+        conn.close()
+
+    sample = []
+    for row in rows:
+        saved = json.loads(row["outcomes_json"] or "{}")
+        bars = [b for b in saved.get("_bars", [])
+                if int(b[0]) < int(row["entry_time_ms"] or 0) + 240 * 60000]
+        if "240" not in saved or len(bars) < 240:
+            continue
+        entry = float(row["entry_price"] or 0)
+        if entry <= 0:
+            continue
+        stop_price, target_price = entry * 0.96, entry * 1.10
+        exit_price, result = None, None
+        for bar in bars[:240]:
+            low, high = float(bar[3]), float(bar[2])
+            if low <= stop_price:
+                exit_price, result = stop_price, "stop"
+                break
+            if high >= target_price:
+                exit_price, result = target_price, "target"
+                break
+        if exit_price is None:
+            exit_price, result = float(bars[239][4]), "time"
+        sample.append({
+            "symbol": row["symbol"], "strategy": row["strategy"],
+            "result": result, "net_return_pct": ((exit_price / entry) * 0.998001 - 1) * 100
+        })
+
+    n = len(sample)
+    targets = sum(1 for x in sample if x["result"] == "target")
+    stops = sum(1 for x in sample if x["result"] == "stop")
+    time_exits = n - targets - stops
+    total_pnl_100 = sum(x["net_return_pct"] for x in sample)
+    avg_return = total_pnl_100 / n if n else 0
+    strategies = []
+    for strategy in sorted({x["strategy"] for x in sample}):
+        group = [x for x in sample if x["strategy"] == strategy]
+        wins = sum(1 for x in group if x["net_return_pct"] > 0)
+        strategies.append("<tr><td>{}</td><td>{}</td><td>{}</td><td>{:+.2f}%</td></tr>".format(
+            strategy, len(group), wins, sum(x["net_return_pct"] for x in group) / len(group)))
+
+    html = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60">
+<title>محاكاة تداول 4 ساعات</title><style>
+body{margin:0;padding:20px;background:#0b1220;color:#edf3fb;font:14px/1.8 Arial,sans-serif}
+main{max-width:1050px;margin:auto}.card{background:#121c2d;border:1px solid #24334a;border-radius:12px;padding:16px;margin:14px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}.n{font-size:25px;font-weight:bold}
+.muted{color:#91a2bb;font-size:12px}.warn{background:#2b2417;border:1px solid #6a5428;padding:13px;border-radius:10px;margin:14px 0}
+table{border-collapse:collapse;width:100%}th,td{padding:11px;border-bottom:1px solid #24334a;text-align:right}th{color:#91a2bb;background:#17263a}a{color:#7cb7ff}
+</style></head><body><main><h1>محاكاة تداول الإشارات خلال 4 ساعات</h1>
+<p class="muted">اختبار ورقي مبسط · دخول بعد الإشارة · لا توجد أوامر حقيقية</p>
+<div class="warn"><b>قواعد المحاكاة:</b> دخول عند افتتاح أول شمعة دقيقة بعد الإشارة، هدف ربح +10%، وقف خسارة -4%، وإذا لم يتحقق أي منهما نخرج عند إغلاق الدقيقة 240. إذا لمس الهدف والوقف داخل الشمعة نفسها نحتسب الوقف أولاً كافتراض محافظ. الرسوم المقدرة 0.1% لكل جهة؛ الانزلاق والسيولة غير محتسبين.</div>
+<div class="grid">
+<div class="card"><div class="muted">الصفقات المكتملة</div><div class="n">"""+str(n)+"""</div></div>
+<div class="card"><div class="muted">وصلت للهدف +10%</div><div class="n">"""+str(targets)+"""</div></div>
+<div class="card"><div class="muted">ضربت وقف -4%</div><div class="n">"""+str(stops)+"""</div></div>
+<div class="card"><div class="muted">خروج بعد 4 ساعات</div><div class="n">"""+str(time_exits)+"""</div></div>
+<div class="card"><div class="muted">متوسط صافي العائد للصفقة</div><div class="n">"""+("{:+.2f}%".format(avg_return))+"""</div></div>
+<div class="card"><div class="muted">مجموع الربح/الخسارة على صفقات 100 USDT</div><div class="n">"""+("{:+.2f} USDT".format(total_pnl_100))+"""</div></div>
+</div>
+<div class="card"><h2>النتائج حسب نوع الإشارة</h2><table><thead><tr><th>الاستراتيجية</th><th>العينة</th><th>صفقات بعائد موجب</th><th>متوسط صافي العائد</th></tr></thead><tbody>"""+("".join(strategies) or "<tr><td colspan='4'>لا توجد إشارات مكتملة لأربع ساعات بعد.</td></tr>")+"""</tbody></table></div>
+<p class="muted"><a href="/market-scanner/performance-report">العودة إلى تقرير نتائج الاختبار الورقي</a></p>
+</main></body></html>"""
+    return HTMLResponse(html)
+
+
 @router.get("/market-scanner/performance-report", response_class=HTMLResponse)
 async def market_scanner_performance_report():
     data = await market_scanner_performance(limit=200)
@@ -470,7 +550,7 @@ th{color:#91a2bb;background:#17263a}a{color:#7cb7ff}
 <div class="warn"><b>طريقة الحساب:</b> الدخول الافتراضي عند افتتاح أول شمعة دقيقة بعد الإشارة. تُجمع شموع الدقيقة تدريجياً حتى 24 ساعة. لكل فترة نعرض أعلى ارتفاع، وإغلاق آخر شمعة ضمن الفترة، وأكبر هبوط. «وصلت بالقمة» لا يعني أن التنفيذ مضمون. «إغلاق الفترة فوق الهدف» يعني أن آخر إغلاق في تلك الفترة فوق الهدف. الرسوم المقدرة 0.1% لكل جهة؛ الانزلاق وعمق دفتر الأوامر غير محتسبين بعد. الإشارات القديمة قبل تفعيل التقييم لا تُحتسب بأثر رجعي.</div>
 <div class="card"><h2>نتائج كل إشارة عبر جميع الفترات</h2><div class="scroll"><table><thead><tr><th>العملة</th><th>الاستراتيجية</th><th>الدخول</th>"""+horizon_headers+"""</tr></thead><tbody>"""+table+"""</tbody></table></div><p class="muted">كل خلية تعرض أعلى ارتفاع إجمالي / عائد الإغلاق الصافي التقديري.</p></div>
 """+ "".join(target_tables)+"""
-<p class="muted"><a href="/market-scanner/report">العودة إلى ماسح الفرص</a></p>
+<p class="muted"><a href="/market-scanner/4h-trade-simulation">محاكاة تداول 4 ساعات (هدف +10% / وقف -4%)</a> · <a href="/market-scanner/report">العودة إلى ماسح الفرص</a></p>
 </main></body></html>"""
     return HTMLResponse(html)
 
