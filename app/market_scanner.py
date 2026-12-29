@@ -289,14 +289,11 @@ async def market_signal_outcomes_tick():
             entry_time = int(row["entry_time_ms"] or bars[0][0])
             entry_price = float(row["entry_price"] or 0)
             if entry_price <= 0:
-                # First post-signal candle open is the paper entry.
-                symbol = row["symbol"]
-                # The candle open is retrieved separately on the first fetch below.
-                # For backwards-compatible saved bars, use the first candle's open if present.
-                entry_price = float(saved.get("_entry_price") or 0)
+                # Bars retain [open_time, open, high, low, close, close_time].
+                # Use the first post-signal candle open as the paper entry.
+                entry_price = float(saved.get("_entry_price") or bars[0][1])
             if entry_price <= 0:
-                # Re-fetch the entry candle open; bars store high/low/close only.
-                entry_open = await client_entry_open_placeholder()
+                continue
             metrics = {}
             for horizon in HORIZONS_MINUTES:
                 deadline = entry_time + horizon * 60000
@@ -308,7 +305,7 @@ async def market_signal_outcomes_tick():
                     continue
                 peak = max(float(x[2]) for x in window)
                 trough = min(float(x[3]) for x in window)
-                final_close = float(window[-2][4])
+                final_close = float(window[-1][4])
                 targets = {}
                 for target_pct in TARGET_LEVELS_PCT:
                     target_price = entry_price * (1 + target_pct / 100)
