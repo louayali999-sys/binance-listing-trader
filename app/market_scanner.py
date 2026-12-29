@@ -51,6 +51,20 @@ def _db():
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_market_scanner_signals_time ON market_scanner_signals(detected_at_ms DESC)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS market_signal_outcomes (
+            signal_id INTEGER PRIMARY KEY,
+            symbol TEXT NOT NULL,
+            strategy TEXT NOT NULL,
+            signal_candle_ms INTEGER NOT NULL,
+            entry_time_ms INTEGER,
+            entry_price REAL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            outcomes_json TEXT NOT NULL DEFAULT '{}',
+            updated_at_ms INTEGER NOT NULL
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_market_signal_outcomes_status ON market_signal_outcomes(status, updated_at_ms)")
     conn.commit()
     return conn
 
@@ -186,7 +200,7 @@ async def market_scanner_tick(force=False):
         try:
             for s in signals:
                 payload = json.dumps(s, separators=(",", ":"))
-                conn.execute("""
+                cur = conn.execute("""
                     INSERT OR IGNORE INTO market_scanner_signals
                     (symbol,strategy,candle_time_ms,detected_at_ms,reference_price,score,
                      compression_pct,volume_ratio,move_3m_pct,spread_pct,resistance,payload_json)
@@ -195,6 +209,12 @@ async def market_scanner_tick(force=False):
                       s["reference_price"], s["score"], s["compression_pct"],
                       s["volume_ratio"], s["move_3m_pct"], s["spread_pct"],
                       s["resistance"], payload))
+                if cur.rowcount == 1:
+                    conn.execute("""
+                        INSERT OR IGNORE INTO market_signal_outcomes
+                        (signal_id,symbol,strategy,signal_candle_ms,updated_at_ms)
+                        VALUES(?,?,?,?,?)
+                    """, (cur.lastrowid, s["symbol"], s["strategy"], s["candle_time_ms"], now_ms))
             conn.execute("""INSERT INTO market_scanner_runs
                 (scanned_at_ms,markets_considered,markets_analyzed,signal_count,errors)
                 VALUES(?,?,?,?,?)""", (now_ms, len(universe), analyzed, len(signals), errors))
@@ -203,6 +223,96 @@ async def market_scanner_tick(force=False):
             conn.close()
         return {"status": "ok", "scanned_at_ms": now_ms, "markets_considered": len(universe),
                 "markets_analyzed": analyzed, "signal_count": len(signals), "errors": errors}
+
+
+async def market_signal_outcomes_tick():
+    """Forward-only paper evaluation: enter at the next 1m candle open after a signal."""
+    conn = _db()
+    try:
+        pending = conn.execute("""
+            SELECT signal_id,symbol,strategy,signal_candle_ms
+            FROM market_signal_outcomes WHERE status='pending'
+            ORDER BY signal_candle_ms DESC LIMIT 120
+        """).fetchall()
+    finally:
+        conn.close()
+    if not pending:
+        return {"status": "ok", "checked": 0}
+    checked = 0
+    completed = 0
+    semaphore = asyncio.Semaphore(6)
+    async with httpx.AsyncClient(headers={"User-Agent": "MarketSignalPaperAudit/1.0"},
+                                timeout=httpx.Timeout(12.0, connect=5.0)) as client:
+        async def fetch(row):
+            async with semaphore:
+                try:
+                    r = await client.get(f"{BASE_URL}/api/v3/klines", params={
+                        "symbol": row["symbol"], "interval": "1m",
+                        "startTime": int(row["signal_candle_ms"]) + 60000, "limit": 10
+                    })
+                    r.raise_for_status()
+                    now = _now_ms()
+                    bars = [x for x in r.json() if int(x[6]) < now]
+                    return row, bars, None
+                except Exception as exc:
+                    return row, [], str(exc)[:160]
+        results = await asyncio.gather(*(fetch(x) for x in pending))
+    conn = _db()
+    try:
+        for row, bars, error in results:
+            if error or not bars:
+                continue
+            entry = float(bars[0][1])
+            if entry <= 0:
+                continue
+            metrics = {}
+            for horizon in (1, 3, 5, 10):
+                if len(bars) >= horizon:
+                    window = bars[:horizon]
+                    peak = max(float(x[2]) for x in window)
+                    trough = min(float(x[3]) for x in window)
+                    final_close = float(window[-1][4])
+                    # Approximate round-trip fees: 0.1% buy + 0.1% sell.
+                    metrics[str(horizon)] = {
+                        "minutes": horizon,
+                        "peak_return_pct_gross": round((peak / entry - 1) * 100, 4),
+                        "close_return_pct_gross": round((final_close / entry - 1) * 100, 4),
+                        "worst_adverse_pct_gross": round((trough / entry - 1) * 100, 4),
+                        "close_return_pct_after_estimated_fees": round(((final_close / entry) * 0.998001 - 1) * 100, 4)
+                    }
+            complete = len(bars) >= 10
+            conn.execute("""
+                UPDATE market_signal_outcomes SET entry_time_ms=?,entry_price=?,status=?,
+                    outcomes_json=?,updated_at_ms=? WHERE signal_id=?
+            """, (int(bars[0][0]), entry, "complete" if complete else "pending",
+                  json.dumps(metrics, separators=(",", ":")), _now_ms(), row["signal_id"]))
+            checked += 1
+            completed += int(complete)
+        conn.commit()
+    finally:
+        conn.close()
+    return {"status": "ok", "checked": checked, "completed": completed}
+
+
+@router.get("/market-scanner/performance")
+async def market_scanner_performance(limit: int = Query(100, ge=1, le=500)):
+    conn = _db()
+    try:
+        counts = conn.execute("""
+            SELECT status,COUNT(*) AS n FROM market_signal_outcomes GROUP BY status
+        """).fetchall()
+        rows = conn.execute("""
+            SELECT signal_id,symbol,strategy,signal_candle_ms,entry_time_ms,entry_price,status,outcomes_json
+            FROM market_signal_outcomes ORDER BY signal_candle_ms DESC LIMIT ?
+        """, (limit,)).fetchall()
+        return {
+            "status": "ok",
+            "evaluation_method": "Forward-only paper entry at the open of the first 1m candle after the signal candle; gross peak/close/adverse moves and estimated 0.1% fee per side.",
+            "counts": {r["status"]: r["n"] for r in counts},
+            "signals": [{**dict(r), "outcomes": json.loads(r["outcomes_json"])} for r in rows]
+        }
+    finally:
+        conn.close()
 
 
 @router.get("/market-scanner/status")
