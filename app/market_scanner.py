@@ -225,7 +225,7 @@ async def market_scanner_tick(force=False):
                 "markets_analyzed": analyzed, "signal_count": len(signals), "errors": errors}
 
 
-TARGET_LEVELS_PCT = (10, 15, 20, 30, 40, 50, 60, 70, 80, 90, 100, 200, 300, 400, 500, 1000, 2000)
+TARGET_LEVELS_PCT = (10, 15, 20, 30, 40, 50, 60, 70, 80, 90, 100, 200, 300, 400, 500, 900, 1000, 1900, 2000)
 
 
 async def market_signal_outcomes_tick():
@@ -340,14 +340,16 @@ async def market_scanner_performance(limit: int = Query(100, ge=1, le=500)):
                 hit = sum(1 for _, o in eligible
                           if o.get("peak_return_pct_gross", -999) >= target_pct)
                 close_hit = sum(1 for _, o in eligible
-                                if o.get("close_return_pct_gross", -999) >= target_pct)
+                                if (o.get("targets", {}).get(str(target_pct), {}).get("hit_by_close")
+                                    if o.get("targets") else o.get("close_return_pct_gross", -999) >= target_pct))
                 strategies = {}
                 for strategy in sorted({s for s, _ in eligible}):
                     group = [o for s, o in eligible if s == strategy]
                     strategies[strategy] = {
                         "sample_size": len(group),
                         "peak_hits": sum(1 for o in group if o.get("peak_return_pct_gross", -999) >= target_pct),
-                        "close_hits": sum(1 for o in group if o.get("close_return_pct_gross", -999) >= target_pct)
+                        "close_hits": sum(1 for o in group if (o.get("targets", {}).get(str(target_pct), {}).get("hit_by_close")
+                            if o.get("targets") else o.get("close_return_pct_gross", -999) >= target_pct))
                     }
                 by_target.append({
                     "target_pct": target_pct, "sample_size": len(eligible),
@@ -381,8 +383,12 @@ async def market_scanner_performance_report():
     complete = counts.get("complete", 0)
     target_rows = []
     for target in data["target_summary_by_horizon"]["10"]["targets"]:
-        target_rows.append("<tr><td>{}%</td><td>{}</td><td>{:.1f}%</td><td>{}</td><td>{:.1f}%</td><td>{:.2f} / {:.2f} / {:.2f}</td></tr>".format(
-            target["target_pct"], target["peak_hits"], target["peak_hit_rate_pct"] or 0,
+        target_label = "{}%".format(target["target_pct"])
+        multiple_labels = {100: "2x", 200: "3x", 300: "4x", 400: "5x", 900: "10x", 1900: "20x"}
+        if target["target_pct"] in multiple_labels:
+            target_label += " ({})".format(multiple_labels[target["target_pct"]])
+        target_rows.append("<tr><td>{}</td><td>{}</td><td>{:.1f}%</td><td>{}</td><td>{:.1f}%</td><td>{:.2f} / {:.2f} / {:.2f}</td></tr>".format(
+            target_label, target["peak_hits"], target["peak_hit_rate_pct"] or 0,
             target["close_hits"], target["close_hit_rate_pct"] or 0,
             target["estimated_net_pnl_usdt_at_target"]["100"],
             target["estimated_net_pnl_usdt_at_target"]["500"],
