@@ -282,7 +282,7 @@ async def market_signal_outcomes_tick():
                                           if float(bar[2]) >= target_price), None)
                         targets[str(target_pct)] = {
                             "hit_by_high": first_hit is not None,
-                            "hit_by_close": max(float(bar[4]) for bar in window) >= target_price,
+                            "hit_by_close": final_close >= target_price,
                             "first_hit_minute": first_hit,
                             "net_return_at_target_after_estimated_fees_pct":
                                 round(((1 + target_pct / 100) * 0.998001 - 1) * 100, 4),
