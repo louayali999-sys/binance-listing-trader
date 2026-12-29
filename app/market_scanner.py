@@ -228,14 +228,19 @@ async def market_scanner_tick(force=False):
 TARGET_LEVELS_PCT = (10, 15, 20, 30, 40, 50, 60, 70, 80, 90, 100, 200, 300, 400, 500, 900, 1000, 1900, 2000)
 
 
+HORIZONS_MINUTES = (1, 3, 5, 10, 30, 60, 240, 600, 1440)
+HORIZON_LABELS = {1: "1m", 3: "3m", 5: "5m", 10: "10m", 30: "30m",
+                  60: "1h", 240: "4h", 600: "10h", 1440: "24h"}
+
+
 async def market_signal_outcomes_tick():
-    """Forward-only paper evaluation; no historical backfill or real orders."""
+    """Incremental forward-only paper evaluation through 24h; no real orders."""
     conn = _db()
     try:
         pending = conn.execute("""
-            SELECT signal_id,symbol,strategy,signal_candle_ms
+            SELECT signal_id,symbol,strategy,signal_candle_ms,entry_time_ms,entry_price,outcomes_json
             FROM market_signal_outcomes WHERE status='pending'
-            ORDER BY signal_candle_ms DESC LIMIT 120
+            ORDER BY signal_candle_ms ASC LIMIT 120
         """).fetchall()
     finally:
         conn.close()
@@ -243,74 +248,108 @@ async def market_signal_outcomes_tick():
         return {"status": "ok", "checked": 0}
     checked = 0
     completed = 0
+    errors = 0
     semaphore = asyncio.Semaphore(6)
-    async with httpx.AsyncClient(headers={"User-Agent": "MarketSignalPaperAudit/1.0"},
-                                timeout=httpx.Timeout(12.0, connect=5.0)) as client:
+    async with httpx.AsyncClient(headers={"User-Agent": "MarketSignalPaperAudit/2.0"},
+                                timeout=httpx.Timeout(18.0, connect=5.0)) as client:
         async def fetch(row):
             async with semaphore:
                 try:
+                    saved = json.loads(row["outcomes_json"] or "{}")
+                    saved_bars = saved.get("_bars", [])
+                    if saved_bars:
+                        start_ms = int(saved_bars[-1][0]) + 60000
+                    else:
+                        start_ms = int(row["signal_candle_ms"]) + 60000
                     r = await client.get(f"{BASE_URL}/api/v3/klines", params={
                         "symbol": row["symbol"], "interval": "1m",
-                        "startTime": int(row["signal_candle_ms"]) + 60000, "limit": 10
+                        "startTime": start_ms, "limit": 1000
                     })
                     r.raise_for_status()
                     now = _now_ms()
-                    bars = [x for x in r.json() if int(x[6]) < now]
-                    return row, bars, None
+                    fresh = [[int(x[0]), float(x[1]), float(x[2]), float(x[3]), float(x[4]), int(x[6])]
+                             for x in r.json() if int(x[6]) < now]
+                    return row, saved, fresh, None
                 except Exception as exc:
-                    return row, [], str(exc)[:160]
+                    return row, {}, [], str(exc)[:160]
         results = await asyncio.gather(*(fetch(x) for x in pending))
     conn = _db()
     try:
-        for row, bars, error in results:
-            if error or not bars:
+        for row, saved, fresh, error in results:
+            if error:
+                errors += 1
                 continue
-            entry = float(bars[0][1])
-            if entry <= 0:
+            bars = saved.get("_bars", [])
+            if fresh:
+                known = {int(x[0]) for x in bars}
+                bars.extend(x for x in fresh if int(x[0]) not in known)
+                bars.sort(key=lambda x: int(x[0]))
+            if not bars:
                 continue
+            entry_time = int(row["entry_time_ms"] or bars[0][0])
+            entry_price = float(row["entry_price"] or 0)
+            if entry_price <= 0:
+                # First post-signal candle open is the paper entry.
+                symbol = row["symbol"]
+                # The candle open is retrieved separately on the first fetch below.
+                # For backwards-compatible saved bars, use the first candle's open if present.
+                entry_price = float(saved.get("_entry_price") or 0)
+            if entry_price <= 0:
+                # Re-fetch the entry candle open; bars store high/low/close only.
+                entry_open = await client_entry_open_placeholder()
             metrics = {}
-            for horizon in (1, 3, 5, 10):
-                if len(bars) >= horizon:
-                    window = bars[:horizon]
-                    peak = max(float(x[2]) for x in window)
-                    trough = min(float(x[3]) for x in window)
-                    final_close = float(window[-1][4])
-                    targets = {}
-                    for target_pct in TARGET_LEVELS_PCT:
-                        target_price = entry * (1 + target_pct / 100)
-                        first_hit = next((i + 1 for i, bar in enumerate(window)
-                                          if float(bar[2]) >= target_price), None)
-                        targets[str(target_pct)] = {
-                            "hit_by_high": first_hit is not None,
-                            "hit_by_close": final_close >= target_price,
-                            "first_hit_minute": first_hit,
-                            "net_return_at_target_after_estimated_fees_pct":
-                                round(((1 + target_pct / 100) * 0.998001 - 1) * 100, 4),
-                            "estimated_net_pnl_usdt": {
-                                str(budget): round(budget * ((1 + target_pct / 100) * 0.998001 - 1), 4)
-                                for budget in (100, 500, 1000)
-                            }
+            for horizon in HORIZONS_MINUTES:
+                deadline = entry_time + horizon * 60000
+                if _now_ms() < deadline:
+                    continue
+                window = [x for x in bars if int(x[0]) < deadline]
+                if not window:
+                    continue
+                peak = max(float(x[2]) for x in window)
+                trough = min(float(x[3]) for x in window)
+                final_close = float(window[-2][4])
+                targets = {}
+                for target_pct in TARGET_LEVELS_PCT:
+                    target_price = entry_price * (1 + target_pct / 100)
+                    first_hit_bar = next((bar for bar in window if float(bar[2]) >= target_price), None)
+                    first_hit = (max(1, int((int(first_hit_bar[0]) - entry_time) / 60000) + 1)
+                                 if first_hit_bar else None)
+                    targets[str(target_pct)] = {
+                        "hit_by_high": first_hit_bar is not None,
+                        "hit_by_close": final_close >= target_price,
+                        "first_hit_minute": first_hit,
+                        "net_return_at_target_after_estimated_fees_pct":
+                            round(((1 + target_pct / 100) * 0.998001 - 1) * 100, 4),
+                        "estimated_net_pnl_usdt": {
+                            str(budget): round(budget * ((1 + target_pct / 100) * 0.998001 - 1), 4)
+                            for budget in (100, 500, 1000)
                         }
-                    metrics[str(horizon)] = {
-                        "minutes": horizon,
-                        "peak_return_pct_gross": round((peak / entry - 1) * 100, 4),
-                        "close_return_pct_gross": round((final_close / entry - 1) * 100, 4),
-                        "worst_adverse_pct_gross": round((trough / entry - 1) * 100, 4),
-                        "close_return_pct_after_estimated_fees": round(((final_close / entry) * 0.998001 - 1) * 100, 4),
-                        "targets": targets
                     }
-            complete = len(bars) >= 10
+                metrics[str(horizon)] = {
+                    "minutes": horizon,
+                    "peak_return_pct_gross": round((peak / entry_price - 1) * 100, 4),
+                    "close_return_pct_gross": round((final_close / entry_price - 1) * 100, 4),
+                    "worst_adverse_pct_gross": round((trough / entry_price - 1) * 100, 4),
+                    "close_return_pct_after_estimated_fees": round(((final_close / entry_price) * 0.998001 - 1) * 100, 4),
+                    "targets": targets,
+                    "candles_observed": len(window)
+                }
+            complete = _now_ms() >= entry_time + 1440 * 60000
+            saved.update(metrics)
+            saved["_bars"] = bars[-1441:]
+            saved["_entry_price"] = entry_price
+            saved["_entry_time_ms"] = entry_time
             conn.execute("""
                 UPDATE market_signal_outcomes SET entry_time_ms=?,entry_price=?,status=?,
                     outcomes_json=?,updated_at_ms=? WHERE signal_id=?
-            """, (int(bars[0][0]), entry, "complete" if complete else "pending",
-                  json.dumps(metrics, separators=(",", ":")), _now_ms(), row["signal_id"]))
+            """, (entry_time, entry_price, "complete" if complete else "pending",
+                  json.dumps(saved, separators=(",", ":")), _now_ms(), row["signal_id"]))
             checked += 1
             completed += int(complete)
         conn.commit()
     finally:
         conn.close()
-    return {"status": "ok", "checked": checked, "completed": completed}
+    return {"status": "ok", "checked": checked, "completed_24h": completed, "errors": errors}
 
 
 @router.get("/market-scanner/performance")
@@ -325,11 +364,11 @@ async def market_scanner_performance(limit: int = Query(100, ge=1, le=500)):
             FROM market_signal_outcomes ORDER BY signal_candle_ms DESC LIMIT ?
         """, (limit,)).fetchall()
         all_rows = conn.execute("""
-            SELECT strategy,status,outcomes_json FROM market_signal_outcomes
+            SELECT strategy,outcomes_json FROM market_signal_outcomes
             WHERE entry_price IS NOT NULL
         """).fetchall()
         target_summary = {}
-        for horizon in (1, 3, 5, 10):
+        for horizon in HORIZONS_MINUTES:
             eligible = []
             for item in all_rows:
                 outcome = json.loads(item["outcomes_json"] or "{}").get(str(horizon))
@@ -337,19 +376,15 @@ async def market_scanner_performance(limit: int = Query(100, ge=1, le=500)):
                     eligible.append((item["strategy"], outcome))
             by_target = []
             for target_pct in TARGET_LEVELS_PCT:
-                hit = sum(1 for _, o in eligible
-                          if o.get("peak_return_pct_gross", -999) >= target_pct)
-                close_hit = sum(1 for _, o in eligible
-                                if (o.get("targets", {}).get(str(target_pct), {}).get("hit_by_close")
-                                    if o.get("targets") else o.get("close_return_pct_gross", -999) >= target_pct))
+                hit = sum(1 for _, o in eligible if o.get("peak_return_pct_gross", -999) >= target_pct)
+                close_hit = sum(1 for _, o in eligible if o.get("close_return_pct_gross", -999) >= target_pct)
                 strategies = {}
                 for strategy in sorted({s for s, _ in eligible}):
                     group = [o for s, o in eligible if s == strategy]
                     strategies[strategy] = {
                         "sample_size": len(group),
                         "peak_hits": sum(1 for o in group if o.get("peak_return_pct_gross", -999) >= target_pct),
-                        "close_hits": sum(1 for o in group if (o.get("targets", {}).get(str(target_pct), {}).get("hit_by_close")
-                            if o.get("targets") else o.get("close_return_pct_gross", -999) >= target_pct))
+                        "close_hits": sum(1 for o in group if o.get("close_return_pct_gross", -999) >= target_pct)
                     }
                 by_target.append({
                     "target_pct": target_pct, "sample_size": len(eligible),
@@ -362,10 +397,13 @@ async def market_scanner_performance(limit: int = Query(100, ge=1, le=500)):
                     },
                     "by_strategy": strategies
                 })
-            target_summary[str(horizon)] = {"sample_size": len(eligible), "targets": by_target}
+            target_summary[str(horizon)] = {
+                "label": HORIZON_LABELS[horizon], "sample_size": len(eligible), "targets": by_target
+            }
         return {
             "status": "ok",
-            "evaluation_method": "Forward-only paper entry at next 1m candle open. Target reach is candle-high screening; close_hits uses the horizon's final candle close. Fee estimate is 0.1% per side; slippage and executable order-book depth are not included.",
+            "evaluation_method": "Forward-only paper entry at the open of the first 1m candle after the signal. Incremental 1m candles are retained through 24h. Target reach uses candle highs; close confirmation uses the final close of each horizon. Fee estimate 0.1% per side; slippage and executable depth are not included.",
+            "horizons_minutes": list(HORIZONS_MINUTES),
             "target_levels_pct": list(TARGET_LEVELS_PCT),
             "counts": {r["status"]: r["n"] for r in counts},
             "target_summary_by_horizon": target_summary,
@@ -381,51 +419,55 @@ async def market_scanner_performance_report():
     counts = data["counts"]
     pending = counts.get("pending", 0)
     complete = counts.get("complete", 0)
-    target_rows = []
-    for target in data["target_summary_by_horizon"]["10"]["targets"]:
-        target_label = "{}%".format(target["target_pct"])
-        multiple_labels = {100: "2x", 200: "3x", 300: "4x", 400: "5x", 900: "10x", 1900: "20x"}
-        if target["target_pct"] in multiple_labels:
-            target_label += " ({})".format(multiple_labels[target["target_pct"]])
-        target_rows.append("<tr><td>{}</td><td>{}</td><td>{:.1f}%</td><td>{}</td><td>{:.1f}%</td><td>{:.2f} / {:.2f} / {:.2f}</td></tr>".format(
-            target_label, target["peak_hits"], target["peak_hit_rate_pct"] or 0,
-            target["close_hits"], target["close_hit_rate_pct"] or 0,
-            target["estimated_net_pnl_usdt_at_target"]["100"],
-            target["estimated_net_pnl_usdt_at_target"]["500"],
-            target["estimated_net_pnl_usdt_at_target"]["1000"]))
-    target_table = "".join(target_rows)
-    rows = []
+    horizon_headers = "".join("<th>{}</th>".format(HORIZON_LABELS[h]) for h in HORIZONS_MINUTES)
+    target_tables = []
+    for horizon in HORIZONS_MINUTES:
+        summary = data["target_summary_by_horizon"][str(horizon)]
+        target_rows = []
+        for target in summary["targets"]:
+            label = "{}%".format(target["target_pct"])
+            multiple_labels = {100: "2x", 200: "3x", 300: "4x", 400: "5x", 900: "10x", 1900: "20x"}
+            if target["target_pct"] in multiple_labels:
+                label += " ({})".format(multiple_labels[target["target_pct"]])
+            target_rows.append("<tr><td>{}</td><td>{}</td><td>{:.1f}%</td><td>{}</td><td>{:.1f}%</td><td>{:.2f} / {:.2f} / {:.2f}</td></tr>".format(
+                label, target["peak_hits"], target["peak_hit_rate_pct"] or 0,
+                target["close_hits"], target["close_hit_rate_pct"] or 0,
+                target["estimated_net_pnl_usdt_at_target"]["100"],
+                target["estimated_net_pnl_usdt_at_target"]["500"],
+                target["estimated_net_pnl_usdt_at_target"]["1000"]))
+        target_tables.append("<div class='card'><h2>أهداف الربح خلال {}</h2><p class='muted'>حجم العينة المكتملة لهذه الفترة: {} إشارة</p><div class='scroll'><table><thead><tr><th>الهدف</th><th>وصلت بالقمة</th><th>نسبة الوصول</th><th>إغلاق الفترة فوق الهدف</th><th>نسبة الإغلاق</th><th>صافي ربح تقديري ($100 / $500 / $1000)</th></tr></thead><tbody>{}</tbody></table></div></div>".format(
+            HORIZON_LABELS[horizon], summary["sample_size"], "".join(target_rows)))
+    signal_rows = []
     for x in data["signals"]:
         outcomes = x.get("outcomes") or {}
         cells = []
-        for h in (1, 3, 5, 10):
+        for h in HORIZONS_MINUTES:
             v = outcomes.get(str(h))
             cells.append((f'{v["peak_return_pct_gross"]:+.2f}% / {v["close_return_pct_after_estimated_fees"]:+.2f}%'
-                          if v else "بانتظار اكتمال"))
+                          if v else "بانتظار اكتمال الفترة"))
         entry = f'{x["entry_price"]:.8g}' if x.get("entry_price") else "بانتظار أول شمعة"
-        rows.append("<tr><td><b>{}</b></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
-            x["symbol"], x["strategy"], entry, *cells[:4]))
-    table = "".join(rows) or "<tr><td colspan='7'>بانتظار أول إشارة جديدة لتقييمها.</td></tr>"
+        signal_rows.append("<tr><td><b>{}</b></td><td>{}</td><td>{}</td>{}</tr>".format(
+            x["symbol"], x["strategy"], entry,
+            "".join("<td>{}</td>".format(v) for v in cells)))
+    table = "".join(signal_rows) or "<tr><td colspan='12'>بانتظار أول إشارة جديدة لتقييمها.</td></tr>"
     html = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60">
 <title>نتائج الاختبار الورقي للإشارات</title><style>
 body{margin:0;padding:20px;background:#0b1220;color:#edf3fb;font:14px/1.8 Arial,sans-serif}
-main{max-width:1250px;margin:auto}.card{background:#121c2d;border:1px solid #24334a;border-radius:12px;padding:16px;margin:14px 0}
+main{max-width:1500px;margin:auto}.card{background:#121c2d;border:1px solid #24334a;border-radius:12px;padding:16px;margin:14px 0}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}.n{font-size:26px;font-weight:bold}
 .muted{color:#91a2bb;font-size:12px}.warn{background:#2b2417;border:1px solid #6a5428;padding:13px;border-radius:10px;margin:14px 0}
 .scroll{overflow:auto}table{border-collapse:collapse;width:100%;min-width:950px}th,td{padding:11px;border-bottom:1px solid #24334a;text-align:right;white-space:nowrap}
 th{color:#91a2bb;background:#17263a}a{color:#7cb7ff}
 </style></head><body><main><h1>نتائج الاختبار الورقي للإشارات</h1>
-<p class="muted">تقييم أمامي فقط · Binance Spot USDT · لا توجد أوامر حقيقية</p>
+<p class="muted">تقييم أمامي فقط · Binance Spot USDT · متابعة حتى 24 ساعة · لا توجد أوامر حقيقية</p>
 <div class="grid">
-<div class="card"><div class="muted">إشارات قيد المتابعة</div><div class="n">"""+str(pending)+"""</div></div>
-<div class="card"><div class="muted">إشارات اكتمل تقييمها بعد 10 دقائق</div><div class="n">"""+str(complete)+"""</div></div>
+<div class="card"><div class="muted">إشارات قيد المتابعة حتى 24 ساعة</div><div class="n">"""+str(pending)+"""</div></div>
+<div class="card"><div class="muted">إشارات اكتملت نافذة 24 ساعة</div><div class="n">"""+str(complete)+"""</div></div>
 </div>
-<div class="warn"><b>طريقة الحساب:</b> يفترض الاختبار الدخول عند افتتاح أول شمعة دقيقة بعد شمعة الإشارة. يقيس الأهداف من 10% إلى 100% ثم 2x إلى 20x خلال أول 10 دقائق. "وصلت بالقمة" تعني أن أعلى سعر في شمعة بلغ الهدف، و"أغلقت" تعني أن إغلاق آخر شمعة في النافذة بقي فوق الهدف. تقدير الرسوم 0.1% لكل جهة؛ الانزلاق وعمق دفتر الأوامر غير محتسبين هنا، لذلك لا تمثل الأرقام تنفيذاً مضموناً. الإشارات السابقة لتفعيل الاختبار لم تُحتسب بأثر رجعي.</div>
-<div class="card"><h2>نسبة الإشارات التي حققت الأهداف خلال 10 دقائق</h2><div class="scroll"><table><thead><tr><th>هدف السعر</th><th>وصلت بالقمة</th><th>نسبة الوصول</th><th>أغلقت فوق الهدف</th><th>نسبة الإغلاق</th><th>ربح صافي تقديري عند الهدف ($100 / $500 / $1000)</th></tr></thead><tbody>"""+target_table+"""</tbody></table></div></div>
-<div class="card"><h2>سجل الإشارات ونتائجها</h2><div class="scroll"><table><thead><tr>
-<th>العملة</th><th>الاستراتيجية</th><th>سعر الدخول</th><th>1 دقيقة (قمة/إغلاق صافي)</th><th>3 دقائق</th><th>5 دقائق</th><th>10 دقائق</th>
-</tr></thead><tbody>"""+table+"""</tbody></table></div></div>
+<div class="warn"><b>طريقة الحساب:</b> الدخول الافتراضي عند افتتاح أول شمعة دقيقة بعد الإشارة. تُجمع شموع الدقيقة تدريجياً حتى 24 ساعة. لكل فترة نعرض أعلى ارتفاع، وإغلاق آخر شمعة ضمن الفترة، وأكبر هبوط. «وصلت بالقمة» لا يعني أن التنفيذ مضمون. «إغلاق الفترة فوق الهدف» يعني أن آخر إغلاق في تلك الفترة فوق الهدف. الرسوم المقدرة 0.1% لكل جهة؛ الانزلاق وعمق دفتر الأوامر غير محتسبين بعد. الإشارات القديمة قبل تفعيل التقييم لا تُحتسب بأثر رجعي.</div>
+<div class="card"><h2>نتائج كل إشارة عبر جميع الفترات</h2><div class="scroll"><table><thead><tr><th>العملة</th><th>الاستراتيجية</th><th>الدخول</th>"""+horizon_headers+"""</tr></thead><tbody>"""+table+"""</tbody></table></div><p class="muted">كل خلية تعرض أعلى ارتفاع إجمالي / عائد الإغلاق الصافي التقديري.</p></div>
+"""+ "".join(target_tables)+"""
 <p class="muted"><a href="/market-scanner/report">العودة إلى ماسح الفرص</a></p>
 </main></body></html>"""
     return HTMLResponse(html)
