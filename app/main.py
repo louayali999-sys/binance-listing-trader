@@ -10,7 +10,7 @@ from pathlib import Path
 import httpx
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
-from app.market_scanner import router as market_scanner_router, market_scanner_tick
+from app.market_scanner import router as market_scanner_router, market_scanner_tick, market_signal_outcomes_tick
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("listing-monitor")
@@ -279,6 +279,7 @@ async def monitor():
                 await research_candle_import_tick(client)
                 paper_tick()
                 await market_scanner_tick()
+                await market_signal_outcomes_tick()
             except Exception:
                 log.exception("Monitoring cycle failed; will retry")
             await asyncio.sleep(POLL_SECONDS)
