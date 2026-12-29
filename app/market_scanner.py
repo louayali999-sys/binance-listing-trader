@@ -315,6 +315,48 @@ async def market_scanner_performance(limit: int = Query(100, ge=1, le=500)):
         conn.close()
 
 
+@router.get("/market-scanner/performance-report", response_class=HTMLResponse)
+async def market_scanner_performance_report():
+    data = await market_scanner_performance(limit=200)
+    counts = data["counts"]
+    pending = counts.get("pending", 0)
+    complete = counts.get("complete", 0)
+    rows = []
+    for x in data["signals"]:
+        outcomes = x.get("outcomes") or {}
+        cells = []
+        for h in (1, 3, 5, 10):
+            v = outcomes.get(str(h))
+            cells.append((f'{v["peak_return_pct_gross"]:+.2f}% / {v["close_return_pct_after_estimated_fees"]:+.2f}%'
+                          if v else "بانتظار اكتمال"))
+        entry = f'{x["entry_price"]:.8g}' if x.get("entry_price") else "بانتظار أول شمعة"
+        rows.append("<tr><td><b>{}</b></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+            x["symbol"], x["strategy"], entry, *cells[:4]))
+    table = "".join(rows) or "<tr><td colspan='7'>بانتظار أول إشارة جديدة لتقييمها.</td></tr>"
+    html = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60">
+<title>نتائج الاختبار الورقي للإشارات</title><style>
+body{margin:0;padding:20px;background:#0b1220;color:#edf3fb;font:14px/1.8 Arial,sans-serif}
+main{max-width:1250px;margin:auto}.card{background:#121c2d;border:1px solid #24334a;border-radius:12px;padding:16px;margin:14px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}.n{font-size:26px;font-weight:bold}
+.muted{color:#91a2bb;font-size:12px}.warn{background:#2b2417;border:1px solid #6a5428;padding:13px;border-radius:10px;margin:14px 0}
+.scroll{overflow:auto}table{border-collapse:collapse;width:100%;min-width:950px}th,td{padding:11px;border-bottom:1px solid #24334a;text-align:right;white-space:nowrap}
+th{color:#91a2bb;background:#17263a}a{color:#7cb7ff}
+</style></head><body><main><h1>نتائج الاختبار الورقي للإشارات</h1>
+<p class="muted">تقييم أمامي فقط · Binance Spot USDT · لا توجد أوامر حقيقية</p>
+<div class="grid">
+<div class="card"><div class="muted">إشارات قيد المتابعة</div><div class="n">"""+str(pending)+"""</div></div>
+<div class="card"><div class="muted">إشارات اكتمل تقييمها بعد 10 دقائق</div><div class="n">"""+str(complete)+"""</div></div>
+</div>
+<div class="warn"><b>طريقة الحساب:</b> يفترض الاختبار الدخول عند افتتاح أول شمعة دقيقة بعد شمعة الإشارة. يعرض أعلى ارتفاع وأداء الإغلاق بعد 1 و3 و5 و10 دقائق، مع تقدير رسوم 0.1% عند الشراء و0.1% عند البيع. هذه محاكاة أولية وليست ضمان تنفيذ. الإشارات القديمة السابقة لتفعيل هذا الاختبار لم تُحتسب بأثر رجعي.</div>
+<div class="card"><h2>سجل الإشارات ونتائجها</h2><div class="scroll"><table><thead><tr>
+<th>العملة</th><th>الاستراتيجية</th><th>سعر الدخول</th><th>1 دقيقة (قمة/إغلاق صافي)</th><th>3 دقائق</th><th>5 دقائق</th><th>10 دقائق</th>
+</tr></thead><tbody>"""+table+"""</tbody></table></div></div>
+<p class="muted"><a href="/market-scanner/report">العودة إلى ماسح الفرص</a></p>
+</main></body></html>"""
+    return HTMLResponse(html)
+
+
 @router.get("/market-scanner/status")
 async def market_scanner_status():
     conn = _db()
