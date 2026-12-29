@@ -303,7 +303,8 @@ async def market_signal_outcomes_tick():
                 if _now_ms() < deadline:
                     continue
                 window = [x for x in bars if int(x[0]) < deadline]
-                if not window:
+                if not window or int(window[-1][5]) < deadline - 5 * 60000:
+                    # Do not publish a horizon until the downloaded candles cover its end.
                     continue
                 peak = max(float(x[2]) for x in window)
                 trough = min(float(x[3]) for x in window)
@@ -334,7 +335,11 @@ async def market_signal_outcomes_tick():
                     "targets": targets,
                     "candles_observed": len(window)
                 }
-            complete = _now_ms() >= entry_time + 1440 * 60000
+            full_24h_deadline = entry_time + 1440 * 60000
+            last_close_time = int(bars[-1][5]) if len(bars[-1]) > 5 else 0
+            complete = (_now_ms() >= full_24h_deadline and
+                        last_close_time >= full_24h_deadline - 5 * 60000 and
+                        "1440" in metrics)
             saved.update(metrics)
             saved["_bars"] = bars[-1441:]
             saved["_entry_price"] = entry_price
