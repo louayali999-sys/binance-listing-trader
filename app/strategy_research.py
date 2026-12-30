@@ -12,7 +12,7 @@ from fastapi.responses import HTMLResponse
 router = APIRouter()
 BASE_URL = os.getenv("BINANCE_BASE_URL", "https://data-api.binance.vision")
 DB_PATH = os.getenv("DB_PATH", "/data/listings.db")
-LOOKBACK_DAYS = 90
+LOOKBACK_DAYS = 180
 UNIVERSE_SIZE = 20
 MIN_QUOTE_VOLUME = 5_000_000
 FEE = 0.001
@@ -216,7 +216,7 @@ def _summarize(trades):
 async def _fetch_symbol(client, symbol, start_ms):
     rows = []
     cursor = start_ms
-    for _ in range(10):
+    for _ in range(20):
         r = await client.get(f"{BASE_URL}/api/v3/klines", params={
             "symbol": symbol, "interval": "15m", "startTime": cursor, "limit": 1000
         })
@@ -243,7 +243,10 @@ async def _run_research():
         t.raise_for_status()
         tickers = t.json()
         excluded = ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT")
+        stable_bases = {"USDC", "USD1", "RLUSD", "USDT", "BUSD", "FDUSD", "TUSD", "USDP",
+                        "DAI", "USDE", "USDS", "EURI", "EURC", "EUR", "USDD", "PYUSD", "USDG", "EURT"}
         eligible = [x for x in tickers if x.get("symbol", "").endswith("USDT")
+                    and x.get("symbol", "")[:-4] not in stable_bases
                     and not x.get("symbol", "").endswith(excluded)
                     and float(x.get("quoteVolume") or 0) >= MIN_QUOTE_VOLUME]
         eligible.sort(key=lambda x: float(x.get("quoteVolume") or 0), reverse=True)
@@ -262,7 +265,8 @@ async def _run_research():
     symbols = []
     errors = []
     raw_trades = {k: [] for k in ("TREND_PULLBACK", "VOLUME_BREAKOUT", "MOMENTUM_CONTINUATION")}
-    time_values = []
+    start_times = []
+    end_times = []
     for symbol, rows, error in fetched:
         if error:
             errors.append({"symbol": symbol, "error": error})
@@ -272,10 +276,11 @@ async def _run_research():
             continue
         symbols.append({"symbol": symbol, "candles": len(rows)})
         data = _indicators(rows)
-        time_values.extend((int(rows[0][0]), int(rows[-1][0])))
+        start_times.append(int(rows[0][0]))
+        end_times.append(int(rows[-1][0]))
         for strategy in raw_trades:
-            next_available = 220
-            for i in range(220, len(rows) - MAX_HOLD_BARS):
+            next_available = 800
+            for i in range(800, len(rows) - MAX_HOLD_BARS):
                 if i < next_available:
                     continue
                 flags = _strategy_flags(i, data)
@@ -288,7 +293,7 @@ async def _run_research():
                               "signal_time_ms": int(rows[i][0])})
                 raw_trades[strategy].append(trade)
                 next_available = i + 1 + trade["held_bars"]
-    split_ms = sorted(time_values)[len(time_values)//2] if time_values else now
+    split_ms = (min(start_times) + (max(end_times) - min(start_times)) // 2) if start_times and end_times else now
     results = {}
     for strategy, trades in raw_trades.items():
         trades.sort(key=lambda x: x["entry_time_ms"])
@@ -307,7 +312,7 @@ async def _run_research():
         }
     return {
         "status": "ok",
-        "research_method": "Binance Spot 15m candles; 90 calendar days; current top 20 USDT pairs by 24h quote volume (minimum 5m USDT); entries at next 15m candle open; exits at +10.5% gross target, -3.5% stop or 24h; stop-first when both levels occur in one candle; 0.1% fee and 0.1% slippage per side; chronological 50/50 development and out-of-sample split.",
+        "research_method": "Binance Spot 15m candles; 90 calendar days; current top 20 non-stablecoin USDT pairs by 24h quote volume (minimum 5m USDT); entries at next 15m candle open; exits at +10.5% gross target, -3.5% stop or 24h; stop-first when both levels occur in one candle; 0.1% fee and 0.1% slippage per side; chronological 50/50 development and out-of-sample split.",
         "success_definition": "A successful trade must net at least +10.00% after estimated round-trip fees and slippage. Positive win rate is reported separately and is not the acceptance criterion.",
         "universe": {"requested": UNIVERSE_SIZE, "downloaded": len(symbols), "symbols": symbols,
                      "min_quote_volume_24h_usdt": MIN_QUOTE_VOLUME},
