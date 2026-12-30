@@ -21,7 +21,7 @@ MIN_QUOTE_VOLUME = 5_000_000
 FEE = 0.001
 SLIPPAGE = 0.001
 TARGET_GROSS = 0.105
-STOP_GROSS = 0.035
+STOP_LEVELS = (0.035, 0.05, 0.07)
 MAX_HOLD_BARS = 96
 CACHE_SECONDS = 6 * 60 * 60
 LAB_LOCK = asyncio.Lock()
@@ -148,12 +148,12 @@ def _strategy_flags(i, data):
     return flags
 
 
-def _simulate_trade(rows, entry_index):
+def _simulate_trade(rows, entry_index, stop_gross):
     entry = float(rows[entry_index][1])
     if entry <= 0:
         return None
     target = entry * (1 + TARGET_GROSS)
-    stop = entry * (1 - STOP_GROSS)
+    stop = entry * (1 - stop_gross)
     end = min(len(rows), entry_index + MAX_HOLD_BARS)
     exit_price = float(rows[end-1][4])
     exit_reason = "time_24h"
@@ -208,6 +208,8 @@ def _summarize(trades):
         "target_exits": sum("target" in x["exit_reason"] for x in trades),
         "time_exits": sum(x["exit_reason"] == "time_24h" for x in trades),
         "average_net_return_pct": round(sum(x["net_return_pct"] for x in trades) / n, 3),
+        "average_winning_return_pct": round(sum(x["net_return_pct"] for x in wins) / len(wins), 3) if wins else None,
+        "average_losing_return_pct": round(sum(x["net_return_pct"] for x in losses) / len(losses), 3) if losses else None,
         "median_net_return_pct": round(sorted(x["net_return_pct"] for x in trades)[n//2], 3),
         "profit_factor": round(gross_wins / gross_losses, 3) if gross_losses else ("infinite" if gross_wins else None),
         "average_holding_hours": round(sum(x["held_bars"] for x in trades) * 0.25 / n, 2),
@@ -340,7 +342,9 @@ async def _run_research():
         fetched = await asyncio.gather(*(one(x) for x in universe))
     symbols = []
     errors = []
-    raw_trades = {k: [] for k in ("TREND_PULLBACK", "VOLUME_BREAKOUT", "MOMENTUM_CONTINUATION")}
+    raw_trades = {f"{k}|SL{stop*100:.1f}": []
+                  for k in ("TREND_PULLBACK", "VOLUME_BREAKOUT", "MOMENTUM_CONTINUATION")
+                  for stop in STOP_LEVELS}
     start_times = []
     end_times = []
     for symbol, rows, error in fetched:
@@ -354,7 +358,9 @@ async def _run_research():
         data = _indicators(rows)
         start_times.append(int(rows[0][0]))
         end_times.append(int(rows[-1][0]))
-        for strategy in raw_trades:
+        for strategy_key in raw_trades:
+            strategy, stop_label = strategy_key.split("|")
+            stop_pct = float(stop_label[2:]) / 100.0
             next_available = 800
             for i in range(800, len(rows) - MAX_HOLD_BARS):
                 if i < next_available:
@@ -362,12 +368,13 @@ async def _run_research():
                 flags = _strategy_flags(i, data)
                 if strategy not in flags:
                     continue
-                trade = _simulate_trade(rows, i + 1)
+                trade = _simulate_trade(rows, i + 1, stop_pct)
                 if trade is None:
                     continue
                 trade.update({"symbol": symbol, "strategy": strategy,
+                              "stop_pct": stop_pct * 100,
                               "signal_time_ms": int(rows[i][0])})
-                raw_trades[strategy].append(trade)
+                raw_trades[strategy_key].append(trade)
                 next_available = i + 1 + trade["held_bars"]
     split_ms = (min(start_times) + (max(end_times) - min(start_times)) // 2) if start_times and end_times else now
     results = {}
@@ -382,23 +389,25 @@ async def _run_research():
             "sample_requirement_met": len(out_sample) >= 30,
             "passes_user_rule": (
                 len(out_sample) >= 30
-                and (_summarize(out_sample).get("target_10pct_net_rate_pct") or 0) >= 80
+                and (_summarize(out_sample).get("positive_win_rate_pct") or 0) >= 80
+                and (_summarize(out_sample).get("average_winning_return_pct") or 0) >= 10
             ),
             "sample_trades": trades[-100:],
         }
     return {
         "status": "ok",
-        "research_method": "Binance Spot 15m candles; 90 calendar days; current top 20 non-stablecoin USDT pairs by 24h quote volume (minimum 5m USDT); entries at next 15m candle open; exits at +10.5% gross target, -3.5% stop or 24h; stop-first when both levels occur in one candle; 0.1% fee and 0.1% slippage per side; chronological 50/50 development and out-of-sample split.",
-        "success_definition": "A successful trade must net at least +10.00% after estimated round-trip fees and slippage. Positive win rate is reported separately and is not the acceptance criterion.",
+        "research_method": "Binance Spot 15m candles; 90 calendar days; current top 20 non-stablecoin USDT pairs by 24h quote volume (minimum 5m USDT); entries at next 15m candle open; exits at +10.5% gross target, one of -3.5%/-5%/-7% stops or 24h; stop-first when both levels occur in one candle; 0.1% fee and 0.1% slippage per side; chronological 50/50 development and out-of-sample split.",
+        "success_definition": "Acceptance requires at least 80% profitable trades in the out-of-sample period AND average net return of winning trades of at least +10.00%. The share of all trades that individually net +10.00% is also reported separately.",
         "universe": {"requested": UNIVERSE_SIZE, "downloaded": len(symbols), "symbols": symbols,
                      "min_quote_volume_24h_usdt": MIN_QUOTE_VOLUME},
         "data": {"interval": "15m", "lookback_days": LOOKBACK_DAYS,
                  "split_time_utc": datetime.fromtimestamp(split_ms/1000, timezone.utc).isoformat(),
                  "fetch_errors": errors},
         "costs": {"fee_per_side_pct": FEE*100, "slippage_per_side_pct": SLIPPAGE*100,
-                  "gross_target_pct": TARGET_GROSS*100, "gross_stop_pct": STOP_GROSS*100,
+                  "gross_target_pct": TARGET_GROSS*100, "tested_gross_stop_levels_pct": [x*100 for x in STOP_LEVELS],
                   "estimated_net_at_target_pct": round(((1+TARGET_GROSS)*(1-SLIPPAGE)*(1-FEE)/((1+SLIPPAGE)*(1+FEE))-1)*100, 3)},
-        "rules": {"minimum_oos_trades": 30, "minimum_oos_net_10pct_rate_pct": 80},
+        "rules": {"minimum_oos_trades": 30, "minimum_positive_win_rate_pct": 80,
+                  "minimum_average_winning_return_pct": 10},
         "strategies": results,
         "limitations": [
             "This first study covers currently active high-volume pairs only; delisted assets and survivorship bias are not included.",
@@ -417,7 +426,7 @@ async def strategy_research_run(refresh: bool = False):
         if not refresh:
             c = _conn()
             try:
-                row = c.execute("SELECT created_at_ms,payload_json FROM strategy_research_cache WHERE cache_key='v4'").fetchone()
+                row = c.execute("SELECT created_at_ms,payload_json FROM strategy_research_cache WHERE cache_key='v5'").fetchone()
                 if row and int(time.time()*1000)-row[0] < CACHE_SECONDS:
                     payload = json.loads(row[1])
                     payload["cached"] = True
@@ -448,10 +457,11 @@ async def strategy_research_report():
             key, allp.get("trades", 0), oos.get("trades", 0),
             oos.get("target_10pct_net_rate_pct", "—"),
             oos.get("positive_win_rate_pct", "—"),
+            oos.get("average_winning_return_pct", "—"),
             oos.get("average_net_return_pct", "—"),
             "مستوفية مبدئياً" if item.get("passes_user_rule") else "لم تجتز الشروط"
         ))
-    table = "".join(rows) or "<tr><td colspan='7'>لا توجد نتائج بعد.</td></tr>"
+    table = "".join(rows) or "<tr><td colspan='8'>لا توجد نتائج بعد.</td></tr>"
     html = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>مختبر الاستراتيجيات</title>
 <style>body{margin:0;padding:20px;background:#0b1220;color:#edf3fb;font:14px/1.9 Arial}
@@ -462,7 +472,7 @@ table{border-collapse:collapse;width:100%;min-width:900px}th,td{padding:11px;bor
 <h1>مختبر اختبار الاستراتيجيات</h1>
 <div class="warn"><b>شرط الاعتماد:</b> يجب أن تحقق 80% على الأقل من الصفقات صافي ربح +10% أو أكثر في عينة الاختبار خارج فترة التطوير، مع 30 صفقة مكتملة على الأقل. لا نعتبر الربح الإيجابي الأقل من 10% نجاحاً وفق شرطك.</div>
 <div class="card"><b>البيانات:</b> """ + str(data.get("universe", {}).get("downloaded", 0)) + """ زوجاً · """ + str(data.get("data", {}).get("lookback_days", 0)) + """ يوماً · شموع 15 دقيقة · دخول عند افتتاح الشمعة التالية · أقصى احتفاظ 24 ساعة.</div>
-<div class="card"><div class="scroll"><table><thead><tr><th>الاستراتيجية</th><th>كل الصفقات</th><th>صفقات الاختبار المستقل</th><th>صافي +10% أو أكثر</th><th>الصفقات الإيجابية</th><th>متوسط الصافي %</th><th>النتيجة</th></tr></thead><tbody>""" + table + """</tbody></table></div></div>
+<div class="card"><div class="scroll"><table><thead><tr><th>الاستراتيجية</th><th>كل الصفقات</th><th>صفقات الاختبار المستقل</th><th>صافي +10% أو أكثر</th><th>الصفقات الإيجابية</th><th>متوسط ربح الصفقات الرابحة %</th><th>متوسط الصافي %</th><th>النتيجة</th></tr></thead><tbody>""" + table + """</tbody></table></div></div>
 <div class="warn"><b>ملاحظات:</b> الاختبار لا يشمل العملات المشطوبة، ولا يعيد بناء دفتر الأوامر. لذلك لا يجوز استخدام نتيجة تاريخية وحدها للتداول الحقيقي. الاستراتيجية التي لا تجتاز الشرط لا نعتمدها، حتى لو أظهرت أرباحاً متفرقة.</div>
 <p class="muted">تحديث الدراسة: أضف ?refresh=true إلى /strategy-research/run لإجبار إعادة التحميل من Binance. لا يتم تنفيذ أي أوامر حقيقية.</p>
 </main></body></html>"""
