@@ -1,9 +1,12 @@
 import asyncio
+import csv
+import io
 import json
 import os
 import sqlite3
 import time
-from datetime import datetime, timezone
+import zipfile
+from datetime import datetime, timezone, date, timedelta
 
 import httpx
 from fastapi import APIRouter
@@ -213,25 +216,89 @@ def _summarize(trades):
     }
 
 
+def _parse_kline_archive(content):
+    result = []
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        names = [n for n in archive.namelist() if n.lower().endswith(".csv")]
+        if not names:
+            return result
+        with archive.open(names[0]) as raw:
+            reader = csv.reader(io.TextIOWrapper(raw, encoding="utf-8"))
+            for row in reader:
+                if len(row) < 8:
+                    continue
+                try:
+                    int(row[0]); int(row[6])
+                    result.append(row)
+                except (ValueError, TypeError):
+                    continue
+    return result
+
+
 async def _fetch_symbol(client, symbol, start_ms):
+    start_day = datetime.fromtimestamp(start_ms / 1000, timezone.utc).date()
+    now_dt = datetime.now(timezone.utc)
+    today = now_dt.date()
+    first_current_month = date(today.year, today.month, 1)
+    months = []
+    cursor = date(start_day.year, start_day.month, 1)
+    while cursor < first_current_month:
+        months.append(cursor)
+        cursor = date(cursor.year + (cursor.month == 12), 1 if cursor.month == 12 else cursor.month + 1, 1)
+
+    semaphore = asyncio.Semaphore(8)
+
+    async def fetch_zip(url):
+        async with semaphore:
+            response = await client.get(url)
+            if response.status_code == 404:
+                return []
+            response.raise_for_status()
+            return _parse_kline_archive(response.content)
+
+    tasks = []
+    for month in months:
+        ym = f"{month.year}-{month.month:02d}"
+        url = f"https://data.binance.vision/data/spot/monthly/klines/{symbol}/15m/{symbol}-15m-{ym}.zip"
+        tasks.append(fetch_zip(url))
+
+    # The current month is not yet published as a monthly archive. Use its
+    # completed daily archives, then append today's still-forming data from REST.
+    day = first_current_month
+    while day < today:
+        ds = day.isoformat()
+        url = f"https://data.binance.vision/data/spot/daily/klines/{symbol}/15m/{symbol}-15m-{ds}.zip"
+        tasks.append(fetch_zip(url))
+        day += timedelta(days=1)
+
+    batches = await asyncio.gather(*tasks, return_exceptions=True)
     rows = []
-    cursor = start_ms
-    for _ in range(20):
-        r = await client.get(f"{BASE_URL}/api/v3/klines", params={
-            "symbol": symbol, "interval": "15m", "startTime": cursor, "limit": 1000
+    for batch in batches:
+        if isinstance(batch, Exception):
+            continue
+        rows.extend(batch)
+
+    # REST supplies the current UTC day, which is not yet in the daily archive.
+    today_start = int(datetime(today.year, today.month, today.day, tzinfo=timezone.utc).timestamp() * 1000)
+    async with semaphore:
+        recent = await client.get(f"{BASE_URL}/api/v3/klines", params={
+            "symbol": symbol, "interval": "15m", "startTime": today_start, "limit": 200
         })
-        r.raise_for_status()
-        batch = r.json()
-        if not batch:
-            break
-        now = int(time.time() * 1000)
-        rows.extend(x for x in batch if int(x[6]) < now)
-        next_cursor = int(batch[-1][0]) + 900_000
-        if next_cursor <= cursor or len(batch) < 1000:
-            break
-        cursor = next_cursor
-    dedup = {int(x[0]): x for x in rows}
-    return [dedup[k] for k in sorted(dedup)]
+        recent.raise_for_status()
+        rows.extend(x for x in recent.json() if int(x[6]) < int(time.time() * 1000))
+
+    dedup = {}
+    for row in rows:
+        try:
+            ts = int(row[0])
+            if ts >= start_ms and int(row[6]) < int(time.time() * 1000):
+                dedup[ts] = row
+        except (ValueError, TypeError, IndexError):
+            continue
+    result = [dedup[k] for k in sorted(dedup)]
+    if len(result) < 500:
+        raise RuntimeError(f"only {len(result)} archived 15m candles were available")
+    return result
 
 
 async def _run_research():
@@ -341,7 +408,7 @@ async def strategy_research_run(refresh: bool = False):
         if not refresh:
             c = _conn()
             try:
-                row = c.execute("SELECT created_at_ms,payload_json FROM strategy_research_cache WHERE cache_key='v2'").fetchone()
+                row = c.execute("SELECT created_at_ms,payload_json FROM strategy_research_cache WHERE cache_key='v3'").fetchone()
                 if row and int(time.time()*1000)-row[0] < CACHE_SECONDS:
                     payload = json.loads(row[1])
                     payload["cached"] = True
