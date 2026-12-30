@@ -462,7 +462,7 @@ async def strategy_research_run(refresh: bool = False):
         payload = await _run_research()
         c = _conn()
         try:
-            c.execute("INSERT INTO strategy_research_cache(cache_key,created_at_ms,payload_json) VALUES('v2',?,?) "
+            c.execute("INSERT INTO strategy_research_cache(cache_key,created_at_ms,payload_json) VALUES('v7',?,?) "
                       "ON CONFLICT(cache_key) DO UPDATE SET created_at_ms=excluded.created_at_ms,payload_json=excluded.payload_json",
                       (int(time.time()*1000), json.dumps(payload, separators=(",", ":"))))
             c.commit()
