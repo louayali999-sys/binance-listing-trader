@@ -797,6 +797,179 @@ async def market_scanner_target_trade_replay():
     return result
 
 
+
+NO_STOP_REPLAY_FEE = 0.001
+NO_STOP_REPLAY_SLIPPAGE = 0.001
+
+
+def _build_no_stop_24h_replay(limit=108, lookback_hours=24):
+    now = _now_ms()
+    since = now - lookback_hours * 60 * 60 * 1000
+    conn = _db()
+    try:
+        rows = conn.execute("""
+            SELECT signal_id,symbol,strategy,signal_candle_ms,entry_time_ms,entry_price,status,outcomes_json
+            FROM market_signal_outcomes
+            WHERE signal_candle_ms >= ?
+            ORDER BY signal_candle_ms DESC LIMIT ?
+        """, (since, limit)).fetchall()
+    finally:
+        conn.close()
+
+    selected = len(rows)
+    complete_trades = []
+    incomplete = 0
+    for row in rows:
+        if row["status"] != "complete" or not row["entry_time_ms"] or not row["entry_price"]:
+            incomplete += 1
+            continue
+        saved = json.loads(row["outcomes_json"] or "{}")
+        bars = saved.get("_bars", [])
+        entry_time = int(row["entry_time_ms"])
+        entry_price = float(row["entry_price"])
+        deadline = entry_time + 1440 * 60000
+        window = [b for b in bars if entry_time <= int(b[0]) < deadline]
+        # Require essentially full minute coverage and a candle closing at the end
+        # of the 24h window; partial histories must never masquerade as completed trades.
+        if (entry_price <= 0 or len(window) < 1435 or
+                int(window[0][0]) > entry_time or
+                int(window[-1][5]) < deadline - 60000):
+            incomplete += 1
+            continue
+        complete_trades.append({
+            "signal_id": int(row["signal_id"]),
+            "symbol": row["symbol"],
+            "strategy": row["strategy"],
+            "entry_time_ms": entry_time,
+            "entry_price": entry_price,
+            "bars": window
+        })
+
+    target_results = []
+    buy_factor = (1 + NO_STOP_REPLAY_SLIPPAGE) * (1 + NO_STOP_REPLAY_FEE)
+    sell_factor = (1 - NO_STOP_REPLAY_SLIPPAGE) * (1 - NO_STOP_REPLAY_FEE)
+    for target_pct in TARGET_LEVELS_PCT:
+        trades = []
+        for item in complete_trades:
+            entry = item["entry_price"]
+            target_price = entry * (1 + target_pct / 100)
+            exit_price = float(item["bars"][-1][4])
+            reason = "time_24h"
+            held_minutes = 1440
+            for index, bar in enumerate(item["bars"]):
+                opn, high = float(bar[1]), float(bar[2])
+                if opn >= target_price:
+                    exit_price, reason = opn, "target_gap"
+                    held_minutes = index + 1
+                    break
+                if high >= target_price:
+                    exit_price, reason = target_price, "target"
+                    held_minutes = index + 1
+                    break
+            net_return = (exit_price / entry) * sell_factor / buy_factor - 1
+            trades.append({
+                "symbol": item["symbol"],
+                "strategy": item["strategy"],
+                "net_return_pct": net_return * 100,
+                "exit_reason": reason,
+                "held_minutes": held_minutes
+            })
+        wins = [x for x in trades if x["net_return_pct"] > 0]
+        losses = [x for x in trades if x["net_return_pct"] < 0]
+        flat = len(trades) - len(wins) - len(losses)
+        n = len(trades)
+        avg_net = sum(x["net_return_pct"] for x in trades) / n if n else None
+        avg_win = sum(x["net_return_pct"] for x in wins) / len(wins) if wins else None
+        avg_loss = sum(x["net_return_pct"] for x in losses) / len(losses) if losses else None
+        target_hits = sum(x["exit_reason"].startswith("target") for x in trades)
+        target_results.append({
+            "target_pct": target_pct,
+            "sample_size": n,
+            "target_hits": target_hits,
+            "target_hit_rate_pct": round(target_hits / n * 100, 2) if n else None,
+            "winners": len(wins),
+            "losers": len(losses),
+            "breakeven": flat,
+            "win_rate_pct": round(len(wins) / n * 100, 2) if n else None,
+            "average_winner_net_pct": round(avg_win, 3) if avg_win is not None else None,
+            "average_loser_net_pct": round(avg_loss, 3) if avg_loss is not None else None,
+            "average_net_pct": round(avg_net, 3) if avg_net is not None else None,
+            "average_holding_minutes": round(sum(x["held_minutes"] for x in trades) / n, 1) if n else None,
+            "net_pnl_usdt": {
+                str(budget): round(budget * (avg_net / 100) * n, 2) if n and avg_net is not None else 0
+                for budget in (100, 500, 1000)
+            }
+        })
+    return {
+        "status": "ok",
+        "method": {
+            "window": "Latest selected signals detected within the requested lookback; each trade is evaluated over its own first 24 hours after entry.",
+            "selection_limit": limit,
+            "lookback_hours": lookback_hours,
+            "entry": "Stored forward-only paper entry at the open of the first 1m candle after the signal.",
+            "exit": "For each target independently, exit at the first target touch; if never reached, exit at the last close of the 24h window.",
+            "stop_loss": "Disabled; no stop-loss is applied.",
+            "gap_rule": "If a minute candle opens above the target, fill at that candle open; otherwise fill at the target when its high first crosses it.",
+            "costs": "0.1% fee and 0.1% slippage per side, applied to both entry and exit.",
+            "coverage_rule": "Require at least 1,435 of 1,440 minute candles and coverage through the end of the 24h window."
+        },
+        "signals_selected": selected,
+        "completed_eligible": len(complete_trades),
+        "excluded_incomplete": incomplete,
+        "targets": target_results,
+        "note": "OHLC minute candles cannot prove the exact intraminute execution sequence or actual order-book fills. This is a conservative paper replay, not live-trading performance."
+    }
+
+
+@router.get("/market-scanner/no-stop-24h-replay")
+async def market_scanner_no_stop_24h_replay(
+    limit: int = Query(108, ge=1, le=500),
+    lookback_hours: int = Query(24, ge=1, le=168)
+):
+    return _build_no_stop_24h_replay(limit, lookback_hours)
+
+
+@router.get("/market-scanner/no-stop-24h-replay-report", response_class=HTMLResponse)
+async def market_scanner_no_stop_24h_replay_report(
+    limit: int = Query(108, ge=1, le=500),
+    lookback_hours: int = Query(24, ge=1, le=168)
+):
+    data = _build_no_stop_24h_replay(limit, lookback_hours)
+    rows = []
+    for item in data["targets"]:
+        rows.append(
+            "<tr><td>{}%</td><td>{}</td><td>{}</td><td>{}</td><td>{:.1f}%</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:+.3f}%</td><td>{:+.2f}</td><td>{:+.2f}</td><td>{:+.2f}</td></tr>".format(
+                item["target_pct"], item["sample_size"], item["target_hits"],
+                item["winners"], item["win_rate_pct"] or 0, item["losers"],
+                item["breakeven"],
+                "—" if item["average_winner_net_pct"] is None else "{:+.3f}%".format(item["average_winner_net_pct"]),
+                "—" if item["average_loser_net_pct"] is None else "{:+.3f}%".format(item["average_loser_net_pct"]),
+                item["average_net_pct"] or 0,
+                item["net_pnl_usdt"]["100"], item["net_pnl_usdt"]["500"], item["net_pnl_usdt"]["1000"]
+            )
+        )
+    html = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>محاكاة 24 ساعة دون وقف خسارة</title>
+<style>body{margin:0;padding:20px;background:#0b1220;color:#edf3fb;font:14px/1.8 Arial}main{max-width:1450px;margin:auto}
+.card{background:#121c2d;border:1px solid #293a52;border-radius:12px;padding:16px;margin:14px 0}
+.warn{background:#30291e;border:1px solid #765b2c;padding:14px;border-radius:10px;margin:14px 0}
+table{border-collapse:collapse;width:100%;min-width:1100px}th,td{padding:10px;border-bottom:1px solid #293a52;text-align:center;white-space:nowrap}
+th{background:#17263a;color:#aebbd0}.scroll{overflow:auto}.muted{color:#9fb0c7;font-size:12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}.num{font-size:24px;font-weight:bold}
+</style></head><body><main><h1>محاكاة الصفقات خلال 24 ساعة — دون وقف خسارة</h1>
+<div class="warn"><b>قواعد الاختبار:</b> كل هدف يُختبر بشكل مستقل. دخول عند سعر الدخول الورقي المسجل، خروج عند أول لمس للهدف، وإذا لم يصل السعر إلى الهدف نخرج عند إغلاق آخر دقيقة من فترة 24 ساعة. لا يوجد وقف خسارة. احتسبنا رسوماً 0.1% وانزلاقاً 0.1% لكل جهة، مع معالجة فجوة الافتتاح فوق الهدف بسعر الافتتاح.</div>
+<div class="grid">
+<div class="card"><div class="muted">الإشارات المختارة</div><div class="num">""" + str(data["signals_selected"]) + """</div></div>
+<div class="card"><div class="muted">صفقات مكتملة ومؤهلة</div><div class="num">""" + str(data["completed_eligible"]) + """</div></div>
+<div class="card"><div class="muted">مستبعدة لعدم اكتمال البيانات</div><div class="num">""" + str(data["excluded_incomplete"]) + """</div></div>
+<div class="card"><div class="muted">نافذة اختيار الإشارات</div><div class="num">""" + str(lookback_hours) + """ ساعة</div></div>
+</div>
+<div class="card"><div class="scroll"><table><thead><tr><th>الهدف</th><th>العينة</th><th>وصلت للهدف</th><th>رابحة صافياً</th><th>نسبة الربح</th><th>خاسرة</th><th>تعادل</th><th>متوسط الرابحة</th><th>متوسط الخاسرة</th><th>متوسط صافي الصفقة</th><th>صافي P&amp;L على 100$</th><th>على 500$</th><th>على 1000$</th></tr></thead><tbody>""" + ("".join(rows) or "<tr><td colspan='13'>لا توجد صفقات مكتملة كفاية بعد.</td></tr>") + """</tbody></table></div></div>
+<div class="warn">مهم: لمس أعلى الشمعة لا يثبت دائماً إمكانية التنفيذ بهذا السعر. هذه محاكاة ورقية من شموع الدقيقة وليست سجلات صفقات أو دفتر أوامر تاريخياً. راجع عدد الصفقات المؤهلة قبل تفسير النسب.</div>
+<p class="muted">واجهة البيانات: /market-scanner/no-stop-24h-replay</p></main></body></html>"""
+    return HTMLResponse(html)
+
+
 @router.get("/market-scanner/portfolio-replay")
 async def market_scanner_portfolio_replay():
     """Single-account chronological replay; independent scenarios for 1/3/5 concurrent positions."""
