@@ -699,3 +699,99 @@ for x in rows["signals"]) or "<tr><td colspan='9'>لم تظهر إشارات م�
 <p class="muted"><a href="/market-scanner/status">بيانات الحالة</a> · <a href="/market-scanner/signals">سجل الإشارات</a> · <a href="/">الداشبورد الرئيسي</a></p>
 </main></body></html>"""
     return HTMLResponse(html)
+
+
+@router.get("/market-scanner/target-trade-replay")
+async def market_scanner_target_trade_replay():
+    """Conservative OHLC paper replay for 4h/10h exits and +10/+15/+20 targets."""
+    conn = _db()
+    try:
+        rows = conn.execute("""
+            SELECT signal_id,symbol,strategy,signal_candle_ms,entry_time_ms,entry_price,outcomes_json
+            FROM market_signal_outcomes
+            WHERE entry_price IS NOT NULL
+            ORDER BY signal_candle_ms ASC
+        """).fetchall()
+    finally:
+        conn.close()
+
+    fee = 0.001
+    slippage = 0.001
+    stop_pct = 4.0
+    targets = (10, 15, 20)
+    horizons = (240, 600)
+    strategies = ("CONSOLIDATION_BREAKOUT", "BREAKOUT_RETEST", "MOMENTUM_CONTINUATION")
+
+    def summarize(trades):
+        n = len(trades)
+        if not n:
+            return {"sample_size": 0, "target_hits": 0, "stop_hits": 0, "time_exits": 0,
+                    "net_positive": 0, "win_rate_pct": None, "average_net_return_pct": None,
+                    "expectancy_usdt_per_100": None, "profit_factor": None,
+                    "net_pnl_usdt": {"100": 0, "500": 0, "1000": 0}}
+        returns = [x["net_return_pct"] for x in trades]
+        wins = [x for x in returns if x > 0]
+        losses = [x for x in returns if x < 0]
+        gross_profit = sum(wins)
+        gross_loss = abs(sum(losses))
+        total_pct = sum(returns)
+        return {
+            "sample_size": n,
+            "target_hits": sum(1 for x in trades if x["exit_type"] == "target"),
+            "stop_hits": sum(1 for x in trades if x["exit_type"] == "stop"),
+            "time_exits": sum(1 for x in trades if x["exit_type"] == "time"),
+            "net_positive": len(wins),
+            "win_rate_pct": round(len(wins) / n * 100, 2),
+            "average_net_return_pct": round(total_pct / n, 3),
+            "expectancy_usdt_per_100": round(total_pct, 2),
+            "profit_factor": round(gross_profit / gross_loss, 3) if gross_loss else (None if not gross_profit else "infinite"),
+            "net_pnl_usdt": {str(b): round(sum(returns) * b / 100, 2) for b in (100, 500, 1000)}
+        }
+
+    result = {"status": "ok",
+              "method": "Entry at first post-signal 1m open; target +10/+15/+20; stop -4%; stop-first if target and stop occur in the same candle; otherwise exit at target/stop or final close at 4h/10h. Fee 0.1% and slippage 0.1% on each side.",
+              "fee_per_side_pct": 0.1, "slippage_per_side_pct": 0.1, "stop_loss_pct": -4,
+              "horizons": {}, "source_signals_with_entry": len(rows)}
+    for horizon in horizons:
+        result["horizons"][str(horizon)] = {"label": "4h" if horizon == 240 else "10h", "targets": {}}
+        for target in targets:
+            grouped = {s: [] for s in strategies}
+            all_trades = []
+            skipped = 0
+            for row in rows:
+                saved = json.loads(row["outcomes_json"] or "{}")
+                bars = saved.get("_bars") or []
+                entry_time = int(row["entry_time_ms"] or saved.get("_entry_time_ms") or 0)
+                entry = float(row["entry_price"] or saved.get("_entry_price") or 0)
+                if not entry_time or entry <= 0:
+                    skipped += 1
+                    continue
+                deadline = entry_time + horizon * 60000
+                window = [b for b in bars if int(b[0]) >= entry_time and int(b[0]) < deadline]
+                if len(window) < horizon or int(window[-1][5]) < deadline - 5 * 60000:
+                    skipped += 1
+                    continue
+                stop_price = entry * (1 - stop_pct / 100)
+                target_price = entry * (1 + target / 100)
+                exit_price = float(window[-1][4])
+                exit_type = "time"
+                for bar in window[:horizon]:
+                    low, high = float(bar[3]), float(bar[2])
+                    if low <= stop_price:
+                        exit_price, exit_type = stop_price, "stop"
+                        break
+                    if high >= target_price:
+                        exit_price, exit_type = target_price, "target"
+                        break
+                # Buy: 0.1% adverse slippage and 0.1% fee; sell: same.
+                net_factor = (exit_price / entry) * (1 - slippage) * (1 - fee) * (1 - fee) / (1 + slippage)
+                trade = {"exit_type": exit_type, "net_return_pct": (net_factor - 1) * 100}
+                all_trades.append(trade)
+                if row["strategy"] in grouped:
+                    grouped[row["strategy"]].append(trade)
+            result["horizons"][str(horizon)]["targets"][str(target)] = {
+                "skipped_incomplete": skipped,
+                "all_strategies": summarize(all_trades),
+                "by_strategy": {s: summarize(grouped[s]) for s in strategies}
+            }
+    return result
