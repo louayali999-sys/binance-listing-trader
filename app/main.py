@@ -11,6 +11,7 @@ import httpx
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 from app.market_scanner import router as market_scanner_router, market_scanner_tick, market_signal_outcomes_tick
+from app.strategy_research import router as strategy_research_router
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("listing-monitor")
@@ -298,6 +299,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Binance Listing Monitor", version="0.4.0", lifespan=lifespan)
 app.include_router(market_scanner_router)
+app.include_router(strategy_research_router)
 
 
 DASHBOARD_HTML = """<!doctype html>
