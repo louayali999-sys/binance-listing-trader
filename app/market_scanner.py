@@ -1015,3 +1015,217 @@ main{max-width:1450px;margin:auto}.card{background:#121c2d;border:1px solid #243
 <p><a href="/market-scanner/performance-report">العودة إلى تقرير الإشارات</a> · <a href="/market-scanner/report">ماسح الفرص</a></p>
 </main></body></html>"""
     return HTMLResponse(html)
+
+
+# --- Ten-slot portfolio laboratory (paper-only, separate from existing simulator) ---
+
+def _portfolio_lab_candidates():
+    conn = _db()
+    try:
+        rows = conn.execute("""
+            SELECT o.signal_id,o.symbol,o.strategy,o.signal_candle_ms,o.entry_time_ms,
+                   o.entry_price,o.outcomes_json,COALESCE(s.score,0)
+            FROM market_signal_outcomes o
+            LEFT JOIN market_scanner_signals s ON s.id=o.signal_id
+            WHERE o.entry_price IS NOT NULL AND o.status='complete'
+            ORDER BY o.signal_candle_ms ASC
+        """).fetchall()
+    finally:
+        conn.close()
+    candidates = []
+    seen = set()
+    for r in rows:
+        saved = json.loads(r[6] or "{}")
+        bars = saved.get("_bars", [])
+        entry_time = int(r[4] or saved.get("_entry_time_ms") or 0)
+        entry = float(r[5] or saved.get("_entry_price") or 0)
+        if not entry_time or entry <= 0:
+            continue
+        # Require an actual full 24-hour observation window; no partial-window backfill.
+        window = [b for b in bars if len(b) >= 6 and entry_time <= int(b[0]) < entry_time + 1440*60000]
+        if len(window) < 1435:
+            continue
+        key = (r[1], entry_time)
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append({
+            "signal_id": int(r[0]), "symbol": r[1], "strategy": r[2],
+            "signal_time": int(r[3]), "entry_time": entry_time, "entry": entry,
+            "score": float(r[7] or 0), "bars": window[:1440]
+        })
+    return candidates
+
+
+def _portfolio_lab_trade(candidate, exit_mode):
+    entry = candidate["entry"]
+    # 0.1% fee + 0.1% slippage on each side; entry cost and exit proceeds are both charged.
+    entry_cost = entry * 1.002
+    peak = entry
+    active_trailing = False
+    stop_pct = 0.03
+    hard_stop = entry * (1-stop_pct)
+    exit_price = None
+    exit_reason = "time_24h"
+    exit_time = candidate["entry_time"] + 1440*60000
+    for bar in candidate["bars"]:
+        ts, opn, high, low, close = int(bar[0]), float(bar[1]), float(bar[2]), float(bar[3]), float(bar[4])
+        if exit_mode == "adaptive_trail":
+            peak = max(peak, high)
+            if peak >= entry * 1.04:
+                active_trailing = True
+            trail = peak * 0.975 if active_trailing else hard_stop
+            stop = max(hard_stop, trail) if active_trailing else hard_stop
+        elif exit_mode == "wide_stop":
+            stop = entry * 0.97
+        else:
+            stop = hard_stop
+        # Conservative intrabar rule: if stop and target/trailing are both touched,
+        # assume the adverse stop was hit first. A gap below the stop fills at open.
+        if low <= stop:
+            exit_price = min(opn, stop)
+            exit_reason = "stop_or_trail"
+            exit_time = ts + 59999
+            break
+    if exit_price is None:
+        last = candidate["bars"][-1]
+        exit_price = float(last[4])
+        exit_time = int(last[5])
+    net_return = (exit_price * 0.998 / entry_cost) - 1
+    return {
+        "signal_id": candidate["signal_id"], "symbol": candidate["symbol"],
+        "strategy": candidate["strategy"], "score": candidate["score"],
+        "entry_time": candidate["entry_time"], "exit_time": exit_time,
+        "entry_price": entry, "exit_price": exit_price, "exit_reason": exit_reason,
+        "net_return_pct": net_return*100
+    }
+
+
+def _portfolio_lab_run(candidates, mode, exit_mode):
+    # Chronological event replay: 10 independently recycled slots, 10% of current
+    # account equity allocated to each new position. No leverage and no duplicate symbol.
+    prepared = []
+    for c in candidates:
+        if mode == "selective" and c["score"] < 70:
+            continue
+        prepared.append(_portfolio_lab_trade(c, exit_mode))
+    prepared.sort(key=lambda x: (x["entry_time"], -x["score"], x["symbol"]))
+    equity = 1000.0
+    peak_equity = equity
+    max_dd = 0.0
+    open_positions = {}
+    realized = []
+    skipped_full = 0
+    skipped_duplicate = 0
+    max_open = 0
+    for trade in prepared:
+        # Settle all positions whose exits occur at or before this signal's entry.
+        due = sorted([p for p in open_positions.values() if p["exit_time"] <= trade["entry_time"]],
+                     key=lambda x: x["exit_time"])
+        for p in due:
+            equity += p["stake"] * p["net_return_pct"] / 100
+            realized.append(p)
+            del open_positions[p["symbol"]]
+            peak_equity = max(peak_equity, equity)
+            if peak_equity > 0:
+                max_dd = max(max_dd, (peak_equity-equity)/peak_equity*100)
+        if trade["symbol"] in open_positions:
+            skipped_duplicate += 1
+            continue
+        if len(open_positions) >= 10:
+            skipped_full += 1
+            continue
+        stake = equity / 10.0
+        if stake <= 0:
+            continue
+        open_positions[trade["symbol"]] = {**trade, "stake": stake}
+        max_open = max(max_open, len(open_positions))
+    for p in sorted(open_positions.values(), key=lambda x: x["exit_time"]):
+        equity += p["stake"] * p["net_return_pct"] / 100
+        realized.append(p)
+        peak_equity = max(peak_equity, equity)
+        if peak_equity > 0:
+            max_dd = max(max_dd, (peak_equity-equity)/peak_equity*100)
+    wins = sum(1 for x in realized if x["net_return_pct"] > 0)
+    losses = len(realized)-wins
+    gross_profit = sum(x["stake"]*x["net_return_pct"]/100 for x in realized if x["net_return_pct"] > 0)
+    gross_loss = -sum(x["stake"]*x["net_return_pct"]/100 for x in realized if x["net_return_pct"] < 0)
+    daily = {}
+    for x in realized:
+        day = datetime.fromtimestamp(x["exit_time"]/1000, timezone.utc).strftime("%Y-%m-%d")
+        daily[day] = daily.get(day, 0.0) + x["stake"]*x["net_return_pct"]/100
+    daily_values = list(daily.values())
+    return {
+        "mode": mode, "exit_mode": exit_mode, "initial_equity": 1000.0,
+        "final_equity": round(equity, 4), "net_pnl_usdt": round(equity-1000, 4),
+        "net_return_pct": round((equity/1000-1)*100, 4),
+        "max_drawdown_realized_pct": round(max_dd, 4),
+        "closed_trades": len(realized), "wins": wins, "losses": losses,
+        "win_rate_pct": round(wins/len(realized)*100, 2) if realized else None,
+        "profit_factor": round(gross_profit/gross_loss, 3) if gross_loss else (None if not gross_profit else "infinite"),
+        "max_concurrent_positions": max_open, "slots": 10,
+        "skipped_because_all_slots_full": skipped_full,
+        "skipped_duplicate_symbol": skipped_duplicate,
+        "days_with_closed_trades": len(daily),
+        "profitable_days": sum(1 for x in daily_values if x > 0),
+        "losing_days": sum(1 for x in daily_values if x < 0),
+        "profitable_day_rate_pct": round(sum(1 for x in daily_values if x > 0)/len(daily_values)*100, 2) if daily_values else None,
+        "daily_net_pnl": [{"utc_date":k,"net_pnl_usdt":round(v,4)} for k,v in sorted(daily.items())],
+        "trades": [{k:v for k,v in x.items() if k not in ("stake",)} for x in realized[-200:]],
+        "methodology": "Forward signal time; entry at next 1m candle open; max 10 positions; each new position uses 10% of current equity; same symbol cannot overlap; 24h max hold; 0.1% fee + 0.1% slippage per side; stop-first on ambiguous candles. Drawdown is realized-only in this initial replay."
+    }
+
+
+@router.get("/market-scanner/ten-slot-lab")
+async def ten_slot_lab_api():
+    candidates = _portfolio_lab_candidates()
+    runs = []
+    for mode in ("fully_invested", "selective"):
+        for exit_mode in ("fixed_3pct", "wide_stop", "adaptive_trail"):
+            runs.append(_portfolio_lab_run(candidates, mode, exit_mode))
+    return {
+        "status": "ok", "initial_capital_usdt": 1000, "slots": 10,
+        "eligible_complete_24h_signals": len(candidates),
+        "signals_by_strategy": {s:sum(1 for c in candidates if c["strategy"]==s)
+                                for s in sorted({c["strategy"] for c in candidates})},
+        "selection_modes": {
+            "fully_invested": "Use every eligible signal in chronological order until 10 slots are occupied; if fewer than 10 opportunities exist, slots remain empty rather than inventing trades.",
+            "selective": "Only signals with score >= 70; cash may remain unused."
+        },
+        "exit_modes": {
+            "fixed_3pct": "Hard stop -3%, otherwise exit at 24h.",
+            "wide_stop": "Hard stop -3%, otherwise exit at 24h (control variant).",
+            "adaptive_trail": "Hard stop -3%; after price reaches +4%, trail peak by 2.5%; otherwise exit at 24h."
+        },
+        "results": runs
+    }
+
+
+@router.get("/market-scanner/ten-slot-lab-report", response_class=HTMLResponse)
+async def ten_slot_lab_report():
+    data = await ten_slot_lab_api()
+    cards = []
+    for r in data["results"]:
+        cards.append(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{:+.2f} USDT</td><td>{:+.2f}%</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+                r["mode"], r["exit_mode"], r["closed_trades"], r["net_pnl_usdt"],
+                r["net_return_pct"], r["max_drawdown_realized_pct"],
+                r["win_rate_pct"] if r["win_rate_pct"] is not None else "—",
+                r["profitable_day_rate_pct"] if r["profitable_day_rate_pct"] is not None else "—"))
+    sample = data["eligible_complete_24h_signals"]
+    html = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60">
+<title>مختبر المحفظة ذات 10 مراكز</title><style>
+body{margin:0;padding:20px;background:#0b1220;color:#edf3fb;font:14px/1.9 Arial,sans-serif}
+main{max-width:1200px;margin:auto}.card{background:#121c2d;border:1px solid #24334a;border-radius:12px;padding:16px;margin:14px 0}
+.muted{color:#91a2bb;font-size:12px}.warn{background:#2b2417;border:1px solid #6a5428;padding:14px;border-radius:10px;margin:14px 0}
+table{border-collapse:collapse;width:100%;min-width:850px}th,td{padding:11px;border-bottom:1px solid #24334a;text-align:right}th{background:#17263a;color:#91a2bb}.scroll{overflow:auto}a{color:#7cb7ff}
+</style></head><body><main><h1>مختبر المحفظة ذات 10 مراكز</h1>
+<p>رأس المال الابتدائي 1,000 USDT · 10 مراكز كحد أقصى · إعادة تدوير المبلغ بعد إغلاق المركز · الاحتفاظ حتى 24 ساعة.</p>
+<div class="warn"><b>تنبيه منهجي:</b> هذا أول اختبار محفظة باستخدام الإشارات الموجودة حالياً فقط، وليس استراتيجية جديدة مثبتة. لا يفتح النظام صفقات وهمية لمجرد ملء الخانات: إذا لم تتوفر 10 فرص صالحة، ستبقى بعض الخانات غير مشغولة. جميع النتائج ورقية، مع رسوم وانزلاق مقدارهما 0.1% لكل جهة. السحب الأقصى هنا محسوب من الصفقات المغلقة فقط، وليس السحب اللحظي للمراكز المفتوحة.</div>
+<div class="card"><b>الإشارات المكتملة والمتاحة لاختبار 24 ساعة:</b> """+str(sample)+"""</div>
+<div class="card"><h2>مقارنة أوضاع الدخول وطرق الخروج</h2><div class="scroll"><table><thead><tr><th>وضع الدخول</th><th>طريقة الخروج</th><th>الصفقات</th><th>صافي الربح</th><th>العائد</th><th>السحب الأقصى المحقق</th><th>نسبة الفوز</th><th>الأيام الرابحة</th></tr></thead><tbody>"""+("".join(cards) or "<tr><td colspan='8'>لا توجد بيانات مكتملة كافية بعد.</td></tr>")+"""</tbody></table></div></div>
+<div class="card"><h2>كيف نقرأ النتائج؟</h2><p>«ممتلئ قدر الإمكان» يعني استخدام كل إشارة صالحة مع وجود خانة فارغة، وليس الدخول العشوائي. وضع «انتقائي» لا يقبل إلا الإشارات ذات التقييم 70 فأعلى. يتم احتساب حجم كل صفقة عند فتحها على أساس 10% من قيمة المحفظة حينها.</p><p>الاختبار الحالي يستخدم فقط العملات والإشارات التي جمعها الماسح السابق، وعينة 24 ساعة المكتملة. لا يشمل كل عملات Binance ولا يثبت وجود ربح يومي. نحتاج عينة أكبر واختباراً زمنياً خارج العينة قبل اعتماد أي طريقة.</p></div>
+<p class="muted"><a href="/market-scanner/performance-report">نتائج الإشارات</a> · <a href="/market-scanner/report">الماسح المباشر</a> · <a href="/">الداشبورد</a></p>
+</main></body></html>"""
+    return HTMLResponse(html)
