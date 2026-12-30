@@ -795,3 +795,221 @@ async def market_scanner_target_trade_replay():
                 "by_strategy": {s: summarize(grouped[s]) for s in strategies}
             }
     return result
+
+
+@router.get("/market-scanner/portfolio-replay")
+async def market_scanner_portfolio_replay():
+    """Single-account chronological replay; independent scenarios for 1/3/5 concurrent positions."""
+    conn = _db()
+    try:
+        rows = conn.execute("""
+            SELECT o.signal_id,o.symbol,o.strategy,o.signal_candle_ms,o.entry_time_ms,o.entry_price,
+                   o.outcomes_json,COALESCE(s.score,0) AS score
+            FROM market_signal_outcomes o
+            LEFT JOIN market_scanner_signals s ON s.id=o.signal_id
+            WHERE o.entry_price IS NOT NULL
+            ORDER BY o.signal_candle_ms ASC,o.signal_id ASC
+        """).fetchall()
+    finally:
+        conn.close()
+
+    fee = 0.001
+    slip = 0.001
+    allocation_pct = 0.10
+    initial_cash = 1000.0
+    horizons = (240, 600)
+    targets = (10, 15, 20)
+    slot_options = (1, 3, 5)
+    scenarios = {}
+    source_count = len(rows)
+
+    # Prepare one candidate per symbol/entry minute. If several strategies fire
+    # together on the same pair, retain the highest-scored signal only.
+    prepared = {}
+    incomplete = 0
+    for row in rows:
+        saved = json.loads(row["outcomes_json"] or "{}")
+        bars = saved.get("_bars") or []
+        entry_time = int(row["entry_time_ms"] or saved.get("_entry_time_ms") or 0)
+        entry = float(row["entry_price"] or saved.get("_entry_price") or 0)
+        if not entry_time or entry <= 0:
+            incomplete += 1
+            continue
+        for horizon in horizons:
+            deadline = entry_time + horizon * 60000
+            window = [b for b in bars if int(b[0]) >= entry_time and int(b[0]) < deadline]
+            if len(window) < horizon or int(window[-1][5]) < deadline - 5000:
+                continue
+            for target in targets:
+                stop_price = entry * 0.96
+                target_price = entry * (1 + target / 100)
+                exit_price = float(window[-1][4])
+                exit_type = "time"
+                exit_ms = int(window[-1][5])
+                for bar in window[:horizon]:
+                    opn, high, low = float(bar[1]), float(bar[2]), float(bar[3])
+                    close_ms = int(bar[5])
+                    if opn <= stop_price:
+                        exit_price, exit_type, exit_ms = opn, "stop_gap", close_ms
+                        break
+                    if opn >= target_price:
+                        exit_price, exit_type, exit_ms = target_price, "target", close_ms
+                        break
+                    # Conservative OHLC rule: if both levels trade in one minute,
+                    # assume the stop was hit first.
+                    if low <= stop_price and high >= target_price:
+                        exit_price, exit_type, exit_ms = stop_price, "stop_both", close_ms
+                        break
+                    if low <= stop_price:
+                        exit_price, exit_type, exit_ms = stop_price, "stop", close_ms
+                        break
+                    if high >= target_price:
+                        exit_price, exit_type, exit_ms = target_price, "target", close_ms
+                        break
+                buy_cost_factor = (1 + slip) * (1 + fee)
+                sell_proceeds_factor = (1 - slip) * (1 - fee)
+                net_factor = (exit_price / entry) * sell_proceeds_factor / buy_cost_factor
+                key = (horizon, target)
+                item = {
+                    "signal_id": int(row["signal_id"]), "symbol": row["symbol"],
+                    "strategy": row["strategy"], "score": float(row["score"] or 0),
+                    "entry_ms": entry_time, "exit_ms": exit_ms,
+                    "net_factor": net_factor, "net_return_pct": (net_factor - 1) * 100,
+                    "exit_type": exit_type
+                }
+                pkey = (key, row["symbol"], entry_time)
+                old = prepared.get(pkey)
+                if old is None or item["score"] > old["score"]:
+                    prepared[pkey] = item
+
+    def run_portfolio(candidates, max_slots):
+        cash = initial_cash
+        open_positions = []
+        trades = []
+        peak_equity = initial_cash
+        max_dd = 0.0
+        skipped_slots = 0
+        skipped_cash = 0
+        skipped_same_symbol = 0
+        # Process events chronologically; positions are held through the exit
+        # candle close, so a slot is not freed early within that minute.
+        events = sorted(candidates, key=lambda x: (x["entry_ms"], x["signal_id"]))
+        for candidate in events:
+            still_open = []
+            for pos in open_positions:
+                if pos["exit_ms"] <= candidate["entry_ms"]:
+                    cash += pos["stake"] * pos["net_factor"]
+                    trades.append(pos)
+                    equity_now = cash + sum(p["stake"] for p in still_open)
+                    peak_equity = max(peak_equity, equity_now)
+                    if peak_equity > 0:
+                        max_dd = max(max_dd, (peak_equity - equity_now) / peak_equity * 100)
+                else:
+                    still_open.append(pos)
+            open_positions = still_open
+            if any(p["symbol"] == candidate["symbol"] for p in open_positions):
+                skipped_same_symbol += 1
+                continue
+            if len(open_positions) >= max_slots:
+                skipped_slots += 1
+                continue
+            equity = cash + sum(p["stake"] for p in open_positions)
+            stake = equity * allocation_pct
+            if stake <= 0 or cash + 1e-9 < stake:
+                skipped_cash += 1
+                continue
+            open_positions.append({**candidate, "stake": stake})
+            cash -= stake
+
+        for pos in sorted(open_positions, key=lambda x: x["exit_ms"]):
+            cash += pos["stake"] * pos["net_factor"]
+            trades.append(pos)
+            equity_now = cash + sum(p["stake"] for p in open_positions if p is not pos and p["exit_ms"] > pos["exit_ms"])
+            peak_equity = max(peak_equity, equity_now)
+            if peak_equity > 0:
+                max_dd = max(max_dd, (peak_equity - equity_now) / peak_equity * 100)
+        final_equity = cash
+        wins = [t for t in trades if t["net_return_pct"] > 0]
+        losses = [t for t in trades if t["net_return_pct"] < 0]
+        gross_win = sum(t["stake"] * (t["net_factor"] - 1) for t in wins)
+        gross_loss = abs(sum(t["stake"] * (t["net_factor"] - 1) for t in losses))
+        return {
+            "starting_equity_usdt": initial_cash,
+            "final_equity_usdt": round(final_equity, 2),
+            "net_profit_usdt": round(final_equity - initial_cash, 2),
+            "return_pct": round((final_equity / initial_cash - 1) * 100, 2),
+            "max_drawdown_pct_realized": round(max_dd, 2),
+            "trades": len(trades),
+            "winning_trades": len(wins),
+            "losing_trades": len(losses),
+            "win_rate_pct": round(len(wins) / len(trades) * 100, 2) if trades else None,
+            "profit_factor": round(gross_win / gross_loss, 3) if gross_loss else ("infinite" if gross_win else None),
+            "target_exits": sum(t["exit_type"] == "target" for t in trades),
+            "stop_exits": sum(t["exit_type"].startswith("stop") for t in trades),
+            "time_exits": sum(t["exit_type"] == "time" for t in trades),
+            "skipped_max_positions": skipped_slots,
+            "skipped_same_symbol_already_open": skipped_same_symbol,
+            "skipped_insufficient_cash": skipped_cash,
+            "allocation_per_trade_pct_of_equity": 10,
+            "max_simultaneous_positions": max_slots
+        }
+
+    for horizon in horizons:
+        scenarios[str(horizon)] = {"label": "4h" if horizon == 240 else "10h", "targets": {}}
+        for target in targets:
+            candidates = [v for (k, _, _), v in prepared.items() if k == (horizon, target)]
+            # Collapse same-symbol/same-minute duplicates already done above.
+            scenarios[str(horizon)]["targets"][str(target)] = {
+                "sample_signals": len(candidates),
+                "by_max_concurrent_positions": {
+                    str(slots): run_portfolio(candidates, slots) for slots in slot_options
+                }
+            }
+    return {
+        "status": "ok",
+        "method": "One chronological 1000 USDT account. Each entry uses 10% of current equity; proceeds return to cash after exit. Separate scenarios for 1, 3 and 5 concurrent positions. Same-symbol overlapping positions are blocked. Signals at same symbol and entry minute are deduplicated by highest score. Target +10/+15/+20; stop -4%; stop-first if both levels occur in one 1m candle; position slot released only at candle close. Entry and exit each include 0.1% slippage and 0.1% fee.",
+        "source_signals_with_entry": source_count,
+        "signals_without_entry": incomplete,
+        "unique_symbol_entry_candidates": len(prepared),
+        "horizons": scenarios,
+        "limitations": [
+            "OHLC one-minute candles cannot reveal the exact order of trades inside a candle; ambiguous target/stop bars are conservatively counted as stop.",
+            "Exit prices are simulated at stop/target levels (or candle close for time exit); live order-book depth and market impact are not reconstructed.",
+            "Drawdown is realized-equity drawdown at trade exits, not tick-by-tick mark-to-market drawdown.",
+            "10% of equity is allocated per position, not 100% of account; unallocated cash remains idle."
+        ]
+    }
+
+
+@router.get("/market-scanner/portfolio-replay-report", response_class=HTMLResponse)
+async def market_scanner_portfolio_replay_report():
+    data = await market_scanner_portfolio_replay()
+    sections = []
+    for horizon, hdata in data["horizons"].items():
+        rows_html = []
+        for target, tdata in hdata["targets"].items():
+            for slots, r in tdata["by_max_concurrent_positions"].items():
+                rows_html.append(
+                    "<tr><td>+{}%</td><td>{}</td><td>{}</td><td>{:.2f}</td><td>{:+.2f}</td><td>{:+.2f}%</td><td>{:.2f}%</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+                        target, slots, r["trades"], r["final_equity_usdt"], r["net_profit_usdt"],
+                        r["return_pct"], r["max_drawdown_pct_realized"],
+                        r["win_rate_pct"] if r["win_rate_pct"] is not None else "—",
+                        r["target_exits"], r["stop_exits"]))
+        sections.append(
+            "<div class='card'><h2>نتائج نافذة {}</h2><div class='scroll'><table><thead><tr><th>الهدف</th><th>أقصى صفقات متزامنة</th><th>عدد الصفقات</th><th>الرصيد النهائي</th><th>صافي الربح</th><th>العائد</th><th>التراجع الأقصى</th><th>نسبة الصفقات الرابحة</th><th>أهداف</th><th>وقف خسارة</th></tr></thead><tbody>{}</tbody></table></div></div>".format(hdata["label"], "".join(rows_html)))
+    html = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60">
+<title>محاكاة المحفظة الواحدة</title><style>
+body{margin:0;padding:20px;background:#0b1220;color:#edf3fb;font:14px/1.8 Arial,sans-serif}
+main{max-width:1450px;margin:auto}.card{background:#121c2d;border:1px solid #24334a;border-radius:12px;padding:16px;margin:14px 0}
+.muted{color:#91a2bb;font-size:12px}.warn{background:#2b2417;border:1px solid #6a5428;padding:13px;border-radius:10px;margin:14px 0}
+.scroll{overflow:auto}table{border-collapse:collapse;width:100%;min-width:950px}th,td{padding:10px;border-bottom:1px solid #24334a;text-align:right;white-space:nowrap}th{color:#91a2bb;background:#17263a}
+</style></head><body><main><h1>محاكاة المحفظة الواحدة</h1>
+<p class="muted">رصيد ابتدائي 1,000 USDT · حجم الصفقة 10% من equity الحالي · إعادة استثمار الرصيد · اختبار ورقي فقط</p>
+<div class="warn"><b>قواعد المحاكاة:</b> نقارن السماح بصفقة واحدة أو 3 أو 5 صفقات متزامنة. الهدف +10% أو +15% أو +20%، وقف الخسارة -4%، والخروج عند نهاية 4 أو 10 ساعات إذا لم يتحقق الهدف أو الوقف. الرسوم 0.1% والانزلاق 0.1% لكل جهة. إذا لمس الهدف والوقف في شمعة الدقيقة نفسها نحتسب وقف الخسارة أولاً. لا نفتح صفقتين متزامنتين على العملة نفسها.</div>
+<div class="muted">الإشارات ذات وقت الدخول والبيانات المكتملة فقط: """+str(data["unique_symbol_entry_candidates"])+""" مرشحاً فريداً عبر جميع النوافذ والأهداف. إجمالي الإشارات ذات دخول: """+str(data["source_signals_with_entry"])+""".</div>
+"""+ "".join(sections)+"""
+<div class="warn"><b>حدود الدقة:</b> هذه محاكاة تاريخية على شموع الدقيقة وليست سجلاً لتنفيذ أوامر حقيقية. لا تتوفر هنا إعادة بناء كاملة لدفتر الأوامر أو أثر حجم الصفقة على السعر. التراجع المعروض محسوب عند إغلاق الصفقات (وليس لحظياً أثناء بقائها مفتوحة). الأرقام ليست ضماناً للربح ولا تكفي وحدها لاعتماد الاستراتيجية.</div>
+<p><a href="/market-scanner/performance-report">العودة إلى تقرير الإشارات</a> · <a href="/market-scanner/report">ماسح الفرص</a></p>
+</main></body></html>"""
+    return HTMLResponse(html)
