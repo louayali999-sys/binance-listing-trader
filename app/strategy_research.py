@@ -453,7 +453,7 @@ async def strategy_research_report():
     for key, item in data.get("strategies", {}).items():
         allp = item["all_period"]
         oos = item["out_of_sample"]
-        rows.append("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+        rows.append("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
             key, allp.get("trades", 0), oos.get("trades", 0),
             oos.get("target_10pct_net_rate_pct", "—"),
             oos.get("positive_win_rate_pct", "—"),
@@ -470,7 +470,7 @@ main{max-width:1250px;margin:auto}.card{background:#121c2d;border:1px solid #293
 table{border-collapse:collapse;width:100%;min-width:900px}th,td{padding:11px;border-bottom:1px solid #293a52;text-align:right}th{background:#17263a}
 .scroll{overflow:auto}.muted{color:#9fb0c7;font-size:12px}</style></head><body><main>
 <h1>مختبر اختبار الاستراتيجيات</h1>
-<div class="warn"><b>شرط الاعتماد:</b> يجب أن تحقق 80% على الأقل من الصفقات صافي ربح +10% أو أكثر في عينة الاختبار خارج فترة التطوير، مع 30 صفقة مكتملة على الأقل. لا نعتبر الربح الإيجابي الأقل من 10% نجاحاً وفق شرطك.</div>
+<div class="warn"><b>شرط الاعتماد:</b> يجب أن تكون 80% على الأقل من الصفقات رابحة في الاختبار المستقل، وأن يبلغ متوسط ربح الصفقات الرابحة +10% أو أكثر، مع 30 صفقة مكتملة على الأقل.</div>
 <div class="card"><b>البيانات:</b> """ + str(data.get("universe", {}).get("downloaded", 0)) + """ زوجاً · """ + str(data.get("data", {}).get("lookback_days", 0)) + """ يوماً · شموع 15 دقيقة · دخول عند افتتاح الشمعة التالية · أقصى احتفاظ 24 ساعة.</div>
 <div class="card"><div class="scroll"><table><thead><tr><th>الاستراتيجية</th><th>كل الصفقات</th><th>صفقات الاختبار المستقل</th><th>صافي +10% أو أكثر</th><th>الصفقات الإيجابية</th><th>متوسط ربح الصفقات الرابحة %</th><th>متوسط الصافي %</th><th>النتيجة</th></tr></thead><tbody>""" + table + """</tbody></table></div></div>
 <div class="warn"><b>ملاحظات:</b> الاختبار لا يشمل العملات المشطوبة، ولا يعيد بناء دفتر الأوامر. لذلك لا يجوز استخدام نتيجة تاريخية وحدها للتداول الحقيقي. الاستراتيجية التي لا تجتاز الشرط لا نعتمدها، حتى لو أظهرت أرباحاً متفرقة.</div>
