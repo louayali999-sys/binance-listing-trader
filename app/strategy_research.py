@@ -16,7 +16,7 @@ router = APIRouter()
 BASE_URL = os.getenv("BINANCE_BASE_URL", "https://data-api.binance.vision")
 DB_PATH = os.getenv("DB_PATH", "/data/listings.db")
 LOOKBACK_DAYS = 180
-UNIVERSE_SIZE = 20
+UNIVERSE_SIZE = 40
 MIN_QUOTE_VOLUME = 5_000_000
 FEE = 0.001
 SLIPPAGE = 0.001
@@ -452,7 +452,7 @@ async def strategy_research_run(refresh: bool = False):
         if not refresh:
             c = _conn()
             try:
-                row = c.execute("SELECT created_at_ms,payload_json FROM strategy_research_cache WHERE cache_key='v6'").fetchone()
+                row = c.execute("SELECT created_at_ms,payload_json FROM strategy_research_cache WHERE cache_key='v7'").fetchone()
                 if row and int(time.time()*1000)-row[0] < CACHE_SECONDS:
                     payload = json.loads(row[1])
                     payload["cached"] = True
