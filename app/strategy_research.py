@@ -104,7 +104,8 @@ def _indicators(rows):
         if hi > 0:
             hi -= 1
         if hi >= 0 and h_ema50[hi] is not None and h_ema200[hi] is not None:
-            htrend.append((h_ema50[hi] > h_ema200[hi], hclose[hi] > h_ema50[hi]))
+            strength = (h_ema50[hi] / h_ema200[hi] - 1) * 100 if h_ema200[hi] else 0
+            htrend.append((h_ema50[hi] > h_ema200[hi], hclose[hi] > h_ema50[hi], strength))
         else:
             htrend.append((False, False))
     vol_ratio = [None] * len(rows)
@@ -124,8 +125,12 @@ def _strategy_flags(i, data):
     if i < 220 or any(x[i] is None for x in (ema20, ema50, rsi, vr, high20, high10)):
         return []
     trend_up = htrend[i][0] and htrend[i][1]
+    trend_strength = htrend[i][2]
     green = closes[i] > opens[i]
     ret4 = (closes[i] / closes[i-4] - 1) * 100 if closes[i-4] else 0
+    candle_move = (closes[i] / opens[i] - 1) * 100 if opens[i] else 999
+    compression = ((max(highs[i-20:i]) - min(lows[i-20:i])) /
+                   (sum(closes[i-20:i]) / 20)) * 100 if sum(closes[i-20:i]) else 999
     flags = []
 
     # A: higher-timeframe trend + orderly 15m pullback and bullish reclaim.
@@ -145,6 +150,27 @@ def _strategy_flags(i, data):
             and 1.0 <= ret4 <= 5.0 and vr[i] >= 1.5 and green
             and candle_move <= 4.0):
         flags.append("MOMENTUM_CONTINUATION")
+
+    # D: stricter trend pullback, requiring a clearly separated hourly trend.
+    ema_spread = (ema20[i] / ema50[i] - 1) * 100 if ema50[i] else 0
+    if (trend_up and trend_strength >= 1.5 and ema_spread >= 0.25
+            and lows[i] <= ema20[i] * 1.004 and closes[i] > ema20[i]
+            and 45 <= rsi[i] <= 60 and vr[i] >= 1.2
+            and 0.2 <= ret4 <= 2.5 and green):
+        flags.append("STRONG_TREND_PULLBACK")
+
+    # E: low-volatility compression followed by a high-volume range break.
+    if (trend_up and trend_strength >= 1.0 and compression <= 5.0
+            and closes[i] > high20[i] * 1.001 and vr[i] >= 2.2
+            and 55 <= rsi[i] <= 75 and 0.3 <= candle_move <= 3.5):
+        flags.append("COMPRESSION_BREAKOUT")
+
+    # F: oversold momentum reset within an established hourly uptrend.
+    if (trend_up and trend_strength >= 0.5 and rsi[i-1] is not None
+            and rsi[i-1] < 35 and 35 <= rsi[i] <= 48
+            and closes[i] > highs[i-1] and closes[i] > ema20[i]
+            and vr[i] >= 1.3 and green):
+        flags.append("RSI_REBOUND")
     return flags
 
 
@@ -343,7 +369,7 @@ async def _run_research():
     symbols = []
     errors = []
     raw_trades = {f"{k}|SL{stop*100:.1f}": []
-                  for k in ("TREND_PULLBACK", "VOLUME_BREAKOUT", "MOMENTUM_CONTINUATION")
+                  for k in ("TREND_PULLBACK", "VOLUME_BREAKOUT", "MOMENTUM_CONTINUATION", "STRONG_TREND_PULLBACK", "COMPRESSION_BREAKOUT", "RSI_REBOUND")
                   for stop in STOP_LEVELS}
     start_times = []
     end_times = []
@@ -426,7 +452,7 @@ async def strategy_research_run(refresh: bool = False):
         if not refresh:
             c = _conn()
             try:
-                row = c.execute("SELECT created_at_ms,payload_json FROM strategy_research_cache WHERE cache_key='v5'").fetchone()
+                row = c.execute("SELECT created_at_ms,payload_json FROM strategy_research_cache WHERE cache_key='v6'").fetchone()
                 if row and int(time.time()*1000)-row[0] < CACHE_SECONDS:
                     payload = json.loads(row[1])
                     payload["cached"] = True
