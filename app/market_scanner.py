@@ -1077,7 +1077,7 @@ def _portfolio_lab_trade(candidate, exit_mode):
             trail = peak * 0.975 if active_trailing else hard_stop
             stop = max(hard_stop, trail) if active_trailing else hard_stop
         elif exit_mode == "wide_stop":
-            stop = entry * 0.97
+            stop = entry * 0.95
         else:
             stop = hard_stop
         # Conservative intrabar rule: if stop and target/trailing are both touched,
@@ -1194,7 +1194,7 @@ async def ten_slot_lab_api():
         },
         "exit_modes": {
             "fixed_3pct": "Hard stop -3%, otherwise exit at 24h.",
-            "wide_stop": "Hard stop -3%, otherwise exit at 24h (control variant).",
+            "wide_stop": "Hard stop -5%, otherwise exit at 24h.",
             "adaptive_trail": "Hard stop -3%; after price reaches +4%, trail peak by 2.5%; otherwise exit at 24h."
         },
         "results": runs
