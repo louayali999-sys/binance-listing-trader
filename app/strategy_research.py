@@ -341,7 +341,7 @@ async def strategy_research_run(refresh: bool = False):
         if not refresh:
             c = _conn()
             try:
-                row = c.execute("SELECT created_at_ms,payload_json FROM strategy_research_cache WHERE cache_key='v1'").fetchone()
+                row = c.execute("SELECT created_at_ms,payload_json FROM strategy_research_cache WHERE cache_key='v2'").fetchone()
                 if row and int(time.time()*1000)-row[0] < CACHE_SECONDS:
                     payload = json.loads(row[1])
                     payload["cached"] = True
@@ -351,7 +351,7 @@ async def strategy_research_run(refresh: bool = False):
         payload = await _run_research()
         c = _conn()
         try:
-            c.execute("INSERT INTO strategy_research_cache(cache_key,created_at_ms,payload_json) VALUES('v1',?,?) "
+            c.execute("INSERT INTO strategy_research_cache(cache_key,created_at_ms,payload_json) VALUES('v2',?,?) "
                       "ON CONFLICT(cache_key) DO UPDATE SET created_at_ms=excluded.created_at_ms,payload_json=excluded.payload_json",
                       (int(time.time()*1000), json.dumps(payload, separators=(",", ":"))))
             c.commit()
