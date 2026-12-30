@@ -800,28 +800,28 @@ async def market_scanner_target_trade_replay():
 
 NO_STOP_REPLAY_FEE = 0.001
 NO_STOP_REPLAY_SLIPPAGE = 0.001
+NO_STOP_REPLAY_TARGETS = (10, 30, 100)
 
 
-def _build_no_stop_24h_replay(limit=108, lookback_hours=24):
+def _build_no_stop_24h_replay(limit=500, lookback_hours=168):
     now = _now_ms()
-    # A 24h forward replay can only use a signal cohort that is at least
-    # 24h old. Select the requested lookback window immediately before
-    # that maturity boundary (default: signals from 24h to 48h ago).
     maturity_cutoff = now - 24 * 60 * 60 * 1000
     cohort_start = maturity_cutoff - lookback_hours * 60 * 60 * 1000
     conn = _db()
     try:
         rows = conn.execute("""
-            SELECT signal_id,symbol,strategy,signal_candle_ms,entry_time_ms,entry_price,status,outcomes_json
-            FROM market_signal_outcomes
-            WHERE signal_candle_ms >= ? AND signal_candle_ms < ?
-            ORDER BY signal_candle_ms DESC LIMIT ?
+            SELECT o.signal_id,o.symbol,o.strategy,o.signal_candle_ms,o.entry_time_ms,
+                   o.entry_price,o.status,o.outcomes_json,COALESCE(s.score,0) AS score
+            FROM market_signal_outcomes o
+            LEFT JOIN market_scanner_signals s ON s.id=o.signal_id
+            WHERE o.signal_candle_ms >= ? AND o.signal_candle_ms < ?
+            ORDER BY o.signal_candle_ms DESC LIMIT ?
         """, (cohort_start, maturity_cutoff, limit)).fetchall()
     finally:
         conn.close()
 
     selected = len(rows)
-    complete_trades = []
+    candidates = []
     incomplete = 0
     for row in rows:
         if row["status"] != "complete" or not row["entry_time_ms"] or not row["entry_price"]:
@@ -830,147 +830,253 @@ def _build_no_stop_24h_replay(limit=108, lookback_hours=24):
         saved = json.loads(row["outcomes_json"] or "{}")
         bars = saved.get("_bars", [])
         entry_time = int(row["entry_time_ms"])
-        entry_price = float(row["entry_price"])
+        entry = float(row["entry_price"])
         deadline = entry_time + 1440 * 60000
-        window = [b for b in bars if entry_time <= int(b[0]) < deadline]
-        # Require essentially full minute coverage and a candle closing at the end
-        # of the 24h window; partial histories must never masquerade as completed trades.
-        if (entry_price <= 0 or len(window) < 1435 or
+        window = [b for b in bars if len(b) >= 6 and entry_time <= int(b[0]) < deadline]
+        if (entry <= 0 or len(window) < 1435 or
                 int(window[0][0]) > entry_time or
                 int(window[-1][5]) < deadline - 60000):
             incomplete += 1
             continue
-        complete_trades.append({
-            "signal_id": int(row["signal_id"]),
-            "symbol": row["symbol"],
-            "strategy": row["strategy"],
-            "entry_time_ms": entry_time,
-            "entry_price": entry_price,
-            "bars": window
+        candidates.append({
+            "signal_id": int(row["signal_id"]), "symbol": row["symbol"],
+            "strategy": row["strategy"], "score": float(row["score"] or 0),
+            "signal_time_ms": int(row["signal_candle_ms"]),
+            "entry_time_ms": entry_time, "entry_price": entry, "bars": window
         })
 
-    target_results = []
+    # Collapse simultaneous signals on the same symbol to one candidate,
+    # retaining the highest-scored strategy. Chronological overlap is handled
+    # separately for each target after its actual simulated exit time is known.
+    simultaneous = {}
+    for item in candidates:
+        key = (item["symbol"], item["entry_time_ms"])
+        old = simultaneous.get(key)
+        if old is None or item["score"] > old["score"]:
+            simultaneous[key] = item
+    candidates = sorted(simultaneous.values(),
+                        key=lambda x: (x["entry_time_ms"], x["symbol"], -x["score"]))
+
     buy_factor = (1 + NO_STOP_REPLAY_SLIPPAGE) * (1 + NO_STOP_REPLAY_FEE)
     sell_factor = (1 - NO_STOP_REPLAY_SLIPPAGE) * (1 - NO_STOP_REPLAY_FEE)
-    for target_pct in TARGET_LEVELS_PCT:
-        trades = []
-        for item in complete_trades:
+
+    def simulate_target(target_pct):
+        accepted = []
+        busy_until = {}
+        skipped_overlap = 0
+        for item in candidates:
+            symbol = item["symbol"]
+            entry_time = item["entry_time_ms"]
+            if entry_time < busy_until.get(symbol, 0):
+                skipped_overlap += 1
+                continue
             entry = item["entry_price"]
             target_price = entry * (1 + target_pct / 100)
             exit_price = float(item["bars"][-1][4])
+            exit_time = entry_time + 1440 * 60000
             reason = "time_24h"
-            held_minutes = 1440
+            held = 1440
+            exit_index = len(item["bars"]) - 1
             for index, bar in enumerate(item["bars"]):
                 opn, high = float(bar[1]), float(bar[2])
                 if opn >= target_price:
                     exit_price, reason = opn, "target_gap"
-                    held_minutes = index + 1
+                    exit_time = int(bar[0]) + 60000
+                    held, exit_index = index + 1, index
                     break
                 if high >= target_price:
                     exit_price, reason = target_price, "target"
-                    held_minutes = index + 1
+                    exit_time = int(bar[0]) + 60000
+                    held, exit_index = index + 1, index
                     break
+            observed = item["bars"][:exit_index + 1]
+            lowest = min(float(b[3]) for b in observed)
+            mae_pct = (lowest / entry - 1) * 100
             net_return = (exit_price / entry) * sell_factor / buy_factor - 1
-            trades.append({
-                "symbol": item["symbol"],
-                "strategy": item["strategy"],
+            trade = {
+                "signal_id": item["signal_id"], "symbol": symbol,
+                "strategy": item["strategy"], "score": item["score"],
+                "entry_time_ms": entry_time, "exit_time_ms": exit_time,
+                "entry_price": entry, "exit_price": exit_price,
+                "exit_reason": reason, "held_minutes": held,
                 "net_return_pct": net_return * 100,
-                "exit_reason": reason,
-                "held_minutes": held_minutes
-            })
-        wins = [x for x in trades if x["net_return_pct"] > 0]
-        losses = [x for x in trades if x["net_return_pct"] < 0]
-        flat = len(trades) - len(wins) - len(losses)
-        n = len(trades)
-        avg_net = sum(x["net_return_pct"] for x in trades) / n if n else None
+                "max_adverse_excursion_pct": mae_pct
+            }
+            accepted.append(trade)
+            busy_until[symbol] = exit_time
+
+        wins = [x for x in accepted if x["net_return_pct"] > 0]
+        losses = [x for x in accepted if x["net_return_pct"] < 0]
+        n = len(accepted)
+        avg_net = sum(x["net_return_pct"] for x in accepted) / n if n else None
         avg_win = sum(x["net_return_pct"] for x in wins) / len(wins) if wins else None
         avg_loss = sum(x["net_return_pct"] for x in losses) / len(losses) if losses else None
-        target_hits = sum(x["exit_reason"].startswith("target") for x in trades)
-        target_results.append({
-            "target_pct": target_pct,
-            "sample_size": n,
-            "target_hits": target_hits,
-            "target_hit_rate_pct": round(target_hits / n * 100, 2) if n else None,
-            "winners": len(wins),
-            "losers": len(losses),
-            "breakeven": flat,
-            "win_rate_pct": round(len(wins) / n * 100, 2) if n else None,
+        equity = 1000.0
+        peak = equity
+        max_dd = 0.0
+        for trade in sorted(accepted, key=lambda x: (x["exit_time_ms"], x["entry_time_ms"])):
+            equity *= 1 + trade["net_return_pct"] / 100
+            peak = max(peak, equity)
+            if peak > 0:
+                max_dd = max(max_dd, (peak - equity) / peak * 100)
+        per_symbol = {}
+        for trade in accepted:
+            group = per_symbol.setdefault(trade["symbol"], [])
+            group.append(trade["net_return_pct"])
+        symbol_summary = [
+            {"symbol": symbol, "trades": len(values),
+             "wins": sum(1 for v in values if v > 0),
+             "net_return_sum_pct": round(sum(values), 3),
+             "average_net_pct": round(sum(values) / len(values), 3)}
+            for symbol, values in sorted(per_symbol.items())
+        ]
+        return {
+            "target_pct": target_pct, "sample_size": n,
+            "target_hits": sum(1 for x in accepted if x["exit_reason"].startswith("target")),
+            "winners": len(wins), "losers": len(losses), "breakeven": n-len(wins)-len(losses),
+            "win_rate_pct": round(len(wins)/n*100, 2) if n else None,
             "average_winner_net_pct": round(avg_win, 3) if avg_win is not None else None,
             "average_loser_net_pct": round(avg_loss, 3) if avg_loss is not None else None,
             "average_net_pct": round(avg_net, 3) if avg_net is not None else None,
-            "average_holding_minutes": round(sum(x["held_minutes"] for x in trades) / n, 1) if n else None,
+            "worst_trade_net_pct": round(min((x["net_return_pct"] for x in accepted), default=0), 3) if n else None,
+            "worst_adverse_excursion_pct": round(min((x["max_adverse_excursion_pct"] for x in accepted), default=0), 3) if n else None,
+            "average_adverse_excursion_pct": round(sum(x["max_adverse_excursion_pct"] for x in accepted)/n, 3) if n else None,
+            "average_holding_minutes": round(sum(x["held_minutes"] for x in accepted)/n, 1) if n else None,
+            "max_drawdown_compounded_equal_weight_pct": round(max_dd, 3),
+            "skipped_overlapping_same_symbol": skipped_overlap,
+            "unique_symbols": len(per_symbol),
             "net_pnl_usdt": {
-                str(budget): round(budget * (avg_net / 100) * n, 2) if n and avg_net is not None else 0
+                str(budget): round(budget * (avg_net/100) * n, 2) if n and avg_net is not None else 0
                 for budget in (100, 500, 1000)
-            }
+            },
+            "per_symbol": symbol_summary,
+            "trades": accepted
+        }
+
+    target_results = [simulate_target(t) for t in NO_STOP_REPLAY_TARGETS]
+
+    # Capital-constrained replay: 1,000 USDT, ten 100-USDT slots, no leverage.
+    # Same-symbol positions cannot overlap; available cash and occupied slots
+    # are respected. This is separate from the equal-size statistical table.
+    portfolio_results = []
+    for result in target_results:
+        equity = 1000.0
+        cash = equity
+        open_positions = []
+        closed = []
+        peak_equity = equity
+        max_dd = 0.0
+        skipped_full = 0
+        skipped_cash = 0
+        for trade in sorted(result["trades"], key=lambda x: (x["entry_time_ms"], x["signal_id"])):
+            due = [p for p in open_positions if p["exit_time_ms"] <= trade["entry_time_ms"]]
+            for pos in due:
+                cash += pos["stake"] * (1 + pos["net_return_pct"]/100)
+                closed.append(pos)
+                open_positions.remove(pos)
+            current_equity = cash + sum(p["stake"] for p in open_positions)
+            peak_equity = max(peak_equity, current_equity)
+            if peak_equity:
+                max_dd = max(max_dd, (peak_equity-current_equity)/peak_equity*100)
+            if len(open_positions) >= 10:
+                skipped_full += 1
+                continue
+            if any(p["symbol"] == trade["symbol"] for p in open_positions):
+                continue
+            stake = min(100.0, cash)
+            if stake < 1:
+                skipped_cash += 1
+                continue
+            cash -= stake
+            open_positions.append({**trade, "stake": stake})
+        for pos in sorted(open_positions, key=lambda x: x["exit_time_ms"]):
+            cash += pos["stake"] * (1 + pos["net_return_pct"]/100)
+            closed.append(pos)
+        final_equity = cash
+        peak_equity = max(peak_equity, final_equity)
+        if peak_equity:
+            max_dd = max(max_dd, (peak_equity-final_equity)/peak_equity*100)
+        wins = sum(1 for x in closed if x["net_return_pct"] > 0)
+        portfolio_results.append({
+            "target_pct": result["target_pct"], "initial_capital_usdt": 1000,
+            "final_equity_usdt": round(final_equity, 2),
+            "net_pnl_usdt": round(final_equity-1000, 2),
+            "net_return_pct": round((final_equity/1000-1)*100, 2),
+            "closed_trades": len(closed), "wins": wins, "losses": len(closed)-wins,
+            "win_rate_pct": round(wins/len(closed)*100, 2) if closed else None,
+            "max_concurrent_positions": min(10, max((sum(1 for p in open_positions if p), 0), default=0)),
+            "skipped_full_slots": skipped_full, "skipped_insufficient_cash": skipped_cash,
+            "max_drawdown_realized_pct": round(max_dd, 2)
         })
+
     return {
         "status": "ok",
         "method": {
-            "window": "Signals detected in the requested lookback window ending 24 hours before now, so their full forward 24h observation period has time to mature. Default cohort: signals from 24h to 48h ago.",
-            "selection_limit": limit,
-            "lookback_hours": lookback_hours,
+            "cohort": "Mature signals from the 24-hour maturity boundary back through the requested lookback window.",
+            "lookback_hours": lookback_hours, "selection_limit": limit,
             "entry": "Stored forward-only paper entry at the open of the first 1m candle after the signal.",
-            "exit": "For each target independently, exit at the first target touch; if never reached, exit at the last close of the 24h window.",
-            "stop_loss": "Disabled; no stop-loss is applied.",
-            "gap_rule": "If a minute candle opens above the target, fill at that candle open; otherwise fill at the target when its high first crosses it.",
-            "costs": "0.1% fee and 0.1% slippage per side, applied to both entry and exit.",
-            "coverage_rule": "Require at least 1,435 of 1,440 minute candles and coverage through the end of the 24h window."
+            "exit": "For each target independently, exit at first target touch; otherwise exit at final close of the 24h window.",
+            "stop_loss": "Disabled; no stop-loss.",
+            "deduplication": "Simultaneous signals on the same symbol and entry time are reduced to the highest-scored signal; later signals on the same symbol are skipped until the prior simulated trade exits.",
+            "costs": "0.1% fee and 0.1% slippage per side on entry and exit.",
+            "portfolio": "Separate replay with 1,000 USDT initial capital, 100 USDT maximum per position, at most 10 simultaneous positions, no leverage, and no overlapping position in the same symbol.",
+            "coverage": "At least 1,435 of 1,440 one-minute candles, including coverage through the end of the 24h window."
         },
-        "signals_selected": selected,
-        "completed_eligible": len(complete_trades),
-        "excluded_incomplete": incomplete,
-        "targets": target_results,
-        "note": "OHLC minute candles cannot prove the exact intraminute execution sequence or actual order-book fills. This is a conservative paper replay, not live-trading performance."
+        "signals_selected": selected, "completed_eligible_before_dedup": len(candidates),
+        "excluded_incomplete": incomplete, "simultaneous_duplicates_removed": selected - incomplete - len(candidates),
+        "targets": target_results, "capital_constrained_portfolio": portfolio_results,
+        "note": "Paper replay from 1m OHLC candles; target fills, spread, queue priority and market impact cannot be proven. No live execution."
     }
 
 
 @router.get("/market-scanner/no-stop-24h-replay")
 async def market_scanner_no_stop_24h_replay(
-    limit: int = Query(108, ge=1, le=500),
-    lookback_hours: int = Query(24, ge=1, le=168)
+    limit: int = Query(500, ge=1, le=1000),
+    lookback_hours: int = Query(168, ge=1, le=720)
 ):
     return _build_no_stop_24h_replay(limit, lookback_hours)
 
 
 @router.get("/market-scanner/no-stop-24h-replay-report", response_class=HTMLResponse)
 async def market_scanner_no_stop_24h_replay_report(
-    limit: int = Query(108, ge=1, le=500),
-    lookback_hours: int = Query(24, ge=1, le=168)
+    limit: int = Query(500, ge=1, le=1000),
+    lookback_hours: int = Query(168, ge=1, le=720)
 ):
     data = _build_no_stop_24h_replay(limit, lookback_hours)
     rows = []
     for item in data["targets"]:
         rows.append(
-            "<tr><td>{}%</td><td>{}</td><td>{}</td><td>{}</td><td>{:.1f}%</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:+.3f}%</td><td>{:+.2f}</td><td>{:+.2f}</td><td>{:+.2f}</td></tr>".format(
+            "<tr><td>{}%</td><td>{}</td><td>{}</td><td>{}</td><td>{:.1f}%</td><td>{}</td><td>{:+.3f}%</td><td>{:+.3f}%</td><td>{:+.3f}%</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
                 item["target_pct"], item["sample_size"], item["target_hits"],
                 item["winners"], item["win_rate_pct"] or 0, item["losers"],
-                item["breakeven"],
-                "—" if item["average_winner_net_pct"] is None else "{:+.3f}%".format(item["average_winner_net_pct"]),
-                "—" if item["average_loser_net_pct"] is None else "{:+.3f}%".format(item["average_loser_net_pct"]),
-                item["average_net_pct"] or 0,
-                item["net_pnl_usdt"]["100"], item["net_pnl_usdt"]["500"], item["net_pnl_usdt"]["1000"]
+                item["average_winner_net_pct"] or 0, item["average_loser_net_pct"] or 0,
+                item["average_net_pct"] or 0, item["worst_trade_net_pct"] or 0,
+                item["worst_adverse_excursion_pct"] or 0, item["average_holding_minutes"] or 0
+            )
+        )
+    portfolio_rows = []
+    for item in data["capital_constrained_portfolio"]:
+        portfolio_rows.append(
+            "<tr><td>{}%</td><td>{}</td><td>{:+.2f}</td><td>{:+.2f}%</td><td>{}</td><td>{:.1f}%</td><td>{:.2f}%</td></tr>".format(
+                item["target_pct"], item["closed_trades"], item["net_pnl_usdt"],
+                item["net_return_pct"], item["wins"], item["win_rate_pct"] or 0,
+                item["max_drawdown_realized_pct"]
             )
         )
     html = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>محاكاة 24 ساعة دون وقف خسارة</title>
-<style>body{margin:0;padding:20px;background:#0b1220;color:#edf3fb;font:14px/1.8 Arial}main{max-width:1450px;margin:auto}
+<style>body{margin:0;padding:20px;background:#0b1220;color:#edf3fb;font:14px/1.8 Arial}main{max-width:1500px;margin:auto}
 .card{background:#121c2d;border:1px solid #293a52;border-radius:12px;padding:16px;margin:14px 0}
 .warn{background:#30291e;border:1px solid #765b2c;padding:14px;border-radius:10px;margin:14px 0}
-table{border-collapse:collapse;width:100%;min-width:1100px}th,td{padding:10px;border-bottom:1px solid #293a52;text-align:center;white-space:nowrap}
+table{border-collapse:collapse;width:100%;min-width:1050px}th,td{padding:10px;border-bottom:1px solid #293a52;text-align:center;white-space:nowrap}
 th{background:#17263a;color:#aebbd0}.scroll{overflow:auto}.muted{color:#9fb0c7;font-size:12px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}.num{font-size:24px;font-weight:bold}
 </style></head><body><main><h1>محاكاة الصفقات خلال 24 ساعة — دون وقف خسارة</h1>
-<div class="warn"><b>قواعد الاختبار:</b> كل هدف يُختبر بشكل مستقل. دخول عند سعر الدخول الورقي المسجل، خروج عند أول لمس للهدف، وإذا لم يصل السعر إلى الهدف نخرج عند إغلاق آخر دقيقة من فترة 24 ساعة. لا يوجد وقف خسارة. احتسبنا رسوماً 0.1% وانزلاقاً 0.1% لكل جهة، مع معالجة فجوة الافتتاح فوق الهدف بسعر الافتتاح.</div>
-<div class="grid">
-<div class="card"><div class="muted">الإشارات المختارة</div><div class="num">""" + str(data["signals_selected"]) + """</div></div>
-<div class="card"><div class="muted">صفقات مكتملة ومؤهلة</div><div class="num">""" + str(data["completed_eligible"]) + """</div></div>
-<div class="card"><div class="muted">مستبعدة لعدم اكتمال البيانات</div><div class="num">""" + str(data["excluded_incomplete"]) + """</div></div>
-<div class="card"><div class="muted">نافذة اختيار الإشارات</div><div class="num">""" + str(lookback_hours) + """ ساعة</div></div>
-</div>
-<div class="card"><div class="scroll"><table><thead><tr><th>الهدف</th><th>العينة</th><th>وصلت للهدف</th><th>رابحة صافياً</th><th>نسبة الربح</th><th>خاسرة</th><th>تعادل</th><th>متوسط الرابحة</th><th>متوسط الخاسرة</th><th>متوسط صافي الصفقة</th><th>صافي P&amp;L على 100$</th><th>على 500$</th><th>على 1000$</th></tr></thead><tbody>""" + ("".join(rows) or "<tr><td colspan='13'>لا توجد صفقات مكتملة كفاية بعد.</td></tr>") + """</tbody></table></div></div>
-<div class="warn">مهم: لمس أعلى الشمعة لا يثبت دائماً إمكانية التنفيذ بهذا السعر. هذه محاكاة ورقية من شموع الدقيقة وليست سجلات صفقات أو دفتر أوامر تاريخياً. راجع عدد الصفقات المؤهلة قبل تفسير النسب.</div>
-<p class="muted">واجهة البيانات: /market-scanner/no-stop-24h-replay</p></main></body></html>"""
+<div class="warn"><b>القواعد:</b> لا يوجد وقف خسارة. كل هدف يُختبر مستقلاً؛ الخروج عند أول وصول للهدف أو عند إغلاق 24 ساعة. الرسوم 0.1% والانزلاق 0.1% لكل جهة. تمت إزالة الإشارات المتزامنة المكررة على العملة نفسها، ومنع تداخل صفقات العملة نفسها حتى خروج الصفقة السابقة.</div>
+<div class="card">الإشارات ضمن النافذة: <b>""" + str(data["signals_selected"]) + """</b> · المكتملة والمؤهلة قبل إزالة التكرار: <b>""" + str(data["completed_eligible_before_dedup"]) + """</b> · المستبعدة لعدم اكتمال البيانات: <b>""" + str(data["excluded_incomplete"]) + """</b> · التكرارات المتزامنة المحذوفة: <b>""" + str(data["simultaneous_duplicates_removed"]) + """</b> · فترة جمع الإشارات: <b>""" + str(data["method"]["lookback_hours"]) + """ ساعة</b>.</div>
+<div class="card"><h2>نتائج الأهداف — إحصائيات كل صفقة</h2><div class="scroll"><table><thead><tr><th>الهدف</th><th>العينة</th><th>وصلت للهدف</th><th>رابحة صافياً</th><th>نسبة الربح</th><th>خاسرة</th><th>متوسط الرابحة</th><th>متوسط الخاسرة</th><th>متوسط صافي الصفقة</th><th>أسوأ صفقة</th><th>أكبر هبوط ضد الدخول</th><th>متوسط مدة الصفقة (دقيقة)</th></tr></thead><tbody>""" + ("".join(rows) or "<tr><td colspan='12'>لا توجد صفقات مكتملة كفاية بعد.</td></tr>") + """</tbody></table></div></div>
+<div class="card"><h2>محاكاة محفظة فعلية برأس مال 1,000 USDT</h2><p>حد أقصى 10 مراكز، 100 USDT لكل مركز، لا رافعة، ولا تداخل على العملة نفسها. الصفقات التي لا تتوفر لها سيولة نقدية أو خانة تبقى متروكة.</p><div class="scroll"><table><thead><tr><th>الهدف</th><th>الصفقات المغلقة</th><th>صافي الربح</th><th>العائد</th><th>الرابحة</th><th>نسبة الفوز</th><th>السحب الأقصى المحقق</th></tr></thead><tbody>""" + ("".join(portfolio_rows) or "<tr><td colspan='7'>لا توجد بيانات.</td></tr>") + """</tbody></table></div></div>
+<div class="warn">حدود الاختبار: بيانات شموع الدقيقة لا تثبت تنفيذ الأمر عند لمس الهدف، ولا تتضمن إعادة بناء دفتر الأوامر أو أثر حجم الصفقة على السعر. السحب المعروض في المحفظة محسوب عند إغلاق الصفقات فقط وليس لحظياً أثناء بقائها مفتوحة. هذه نتائج ورقية وليست أداءً حقيقياً.</div>
+<p class="muted">واجهة JSON: /market-scanner/no-stop-24h-replay</p></main></body></html>"""
     return HTMLResponse(html)
 
 
