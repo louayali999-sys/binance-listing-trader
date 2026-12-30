@@ -16,7 +16,7 @@ router = APIRouter()
 BASE_URL = os.getenv("BINANCE_BASE_URL", "https://data-api.binance.vision")
 DB_PATH = os.getenv("DB_PATH", "/data/listings.db")
 LOOKBACK_DAYS = 180
-UNIVERSE_SIZE = 40
+UNIVERSE_SIZE = 20
 MIN_QUOTE_VOLUME = 5_000_000
 FEE = 0.001
 SLIPPAGE = 0.001
@@ -283,7 +283,7 @@ async def _fetch_symbol(client, symbol, start_ms):
         months.append(cursor)
         cursor = date(cursor.year + (cursor.month == 12), 1 if cursor.month == 12 else cursor.month + 1, 1)
 
-    semaphore = asyncio.Semaphore(8)
+    semaphore = asyncio.Semaphore(2)
 
     async def fetch_zip(url):
         async with semaphore:
@@ -355,7 +355,7 @@ async def _run_research():
                     and float(x.get("quoteVolume") or 0) >= MIN_QUOTE_VOLUME]
         eligible.sort(key=lambda x: float(x.get("quoteVolume") or 0), reverse=True)
         universe = eligible[:UNIVERSE_SIZE]
-        sem = asyncio.Semaphore(6)
+        sem = asyncio.Semaphore(2)
 
         async def one(ticker):
             async with sem:
@@ -474,7 +474,14 @@ async def strategy_research_run(refresh: bool = False):
 
 @router.get("/strategy-research/report", response_class=HTMLResponse)
 async def strategy_research_report():
-    data = await strategy_research_run()
+    conn = _conn()
+    try:
+        cached = conn.execute("SELECT payload_json FROM strategy_research_cache WHERE cache_key='v8'").fetchone()
+    finally:
+        conn.close()
+    if not cached:
+        return HTMLResponse("<html lang='ar' dir='rtl'><meta charset='utf-8'><h2>لا توجد نتائج محفوظة بعد</h2><p>عرض التقرير لا يشغّل الاختبار تلقائياً حفاظاً على استقرار التطبيق.</p></html>")
+    data = json.loads(cached[0])
     rows = []
     for key, item in data.get("strategies", {}).items():
         allp = item["all_period"]
@@ -511,7 +518,7 @@ EARLY_RECOVERY_LOCK = asyncio.Lock()
 EARLY_RECOVERY_CACHE_KEY = "early_recovery_v1"
 EARLY_RECOVERY_CACHE_SECONDS = 6 * 60 * 60
 EARLY_RECOVERY_LOOKBACK_DAYS = 90
-EARLY_RECOVERY_UNIVERSE_SIZE = 100
+EARLY_RECOVERY_UNIVERSE_SIZE = 20
 EARLY_RECOVERY_MIN_QUOTE_VOLUME = 1_000_000
 EARLY_RECOVERY_FEE = 0.001
 EARLY_RECOVERY_SLIPPAGE = 0.001
@@ -534,7 +541,7 @@ async def _early_fetch_completed_months(client, symbol, start_ms, end_ms):
         months.append(cursor)
         cursor = date(cursor.year + (cursor.month == 12),
                       1 if cursor.month == 12 else cursor.month + 1, 1)
-    sem = asyncio.Semaphore(8)
+    sem = asyncio.Semaphore(2)
 
     async def get_month(month):
         ym = f"{month.year}-{month.month:02d}"
@@ -721,7 +728,7 @@ async def _run_early_recovery_research():
                     eligible.append((symbol, quote_volume))
         eligible.sort(key=lambda x: x[1], reverse=True)
         universe = eligible[:EARLY_RECOVERY_UNIVERSE_SIZE]
-        sem = asyncio.Semaphore(8)
+        sem = asyncio.Semaphore(2)
 
         async def fetch_one(symbol):
             async with sem:
@@ -879,7 +886,17 @@ async def early_recovery_research_run(refresh: bool = False):
 
 @router.get("/strategy-research/early-recovery/report", response_class=HTMLResponse)
 async def early_recovery_research_report():
-    data = await early_recovery_research_run()
+    conn = _conn()
+    try:
+        cached = conn.execute(
+            "SELECT payload_json FROM strategy_research_cache WHERE cache_key=?",
+            (EARLY_RECOVERY_CACHE_KEY,)
+        ).fetchone()
+    finally:
+        conn.close()
+    if not cached:
+        return HTMLResponse("<html lang='ar' dir='rtl'><meta charset='utf-8'><h2>لا توجد نتائج محفوظة بعد</h2><p>عرض التقرير لا يشغّل الاختبار تلقائياً حفاظاً على استقرار التطبيق.</p></html>")
+    data = json.loads(cached[0])
     if data.get("status") != "ok":
         return HTMLResponse("<html lang='ar' dir='rtl'><meta charset='utf-8'><h2>الاختبار قيد التنفيذ أو تعذر إكماله</h2><p>أعد فتح الصفحة بعد قليل.</p></html>")
     rows = []
