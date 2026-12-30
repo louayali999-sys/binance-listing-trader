@@ -107,7 +107,7 @@ def _indicators(rows):
             strength = (h_ema50[hi] / h_ema200[hi] - 1) * 100 if h_ema200[hi] else 0
             htrend.append((h_ema50[hi] > h_ema200[hi], hclose[hi] > h_ema50[hi], strength))
         else:
-            htrend.append((False, False))
+            htrend.append((False, False, 0.0))
     vol_ratio = [None] * len(rows)
     for i in range(20, len(rows)):
         avg = sum(volumes[i-20:i]) / 20
