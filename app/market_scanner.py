@@ -964,6 +964,7 @@ def _build_no_stop_24h_replay(limit=500, lookback_hours=168):
         cash = equity
         open_positions = []
         closed = []
+        max_open_positions = 0
         peak_equity = equity
         max_dd = 0.0
         skipped_full = 0
@@ -989,6 +990,7 @@ def _build_no_stop_24h_replay(limit=500, lookback_hours=168):
                 continue
             cash -= stake
             open_positions.append({**trade, "stake": stake})
+            max_open_positions = max(max_open_positions, len(open_positions))
         for pos in sorted(open_positions, key=lambda x: x["exit_time_ms"]):
             cash += pos["stake"] * (1 + pos["net_return_pct"]/100)
             closed.append(pos)
@@ -1004,7 +1006,7 @@ def _build_no_stop_24h_replay(limit=500, lookback_hours=168):
             "net_return_pct": round((final_equity/1000-1)*100, 2),
             "closed_trades": len(closed), "wins": wins, "losses": len(closed)-wins,
             "win_rate_pct": round(wins/len(closed)*100, 2) if closed else None,
-            "max_concurrent_positions": min(10, max((sum(1 for p in open_positions if p), 0), default=0)),
+            "max_concurrent_positions": max_open_positions,
             "skipped_full_slots": skipped_full, "skipped_insufficient_cash": skipped_cash,
             "max_drawdown_realized_pct": round(max_dd, 2)
         })
