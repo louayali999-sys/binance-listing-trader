@@ -422,7 +422,7 @@ async def _run_research():
         }
     return {
         "status": "ok",
-        "research_method": "Binance Spot 15m candles; 90 calendar days; current top 20 non-stablecoin USDT pairs by 24h quote volume (minimum 5m USDT); entries at next 15m candle open; exits at +10.5% gross target, one of -3.5%/-5%/-7% stops or 24h; stop-first when both levels occur in one candle; 0.1% fee and 0.1% slippage per side; chronological 50/50 development and out-of-sample split.",
+        "research_method": "Binance Spot 15m candles; 180 calendar days; current top 40 non-stablecoin USDT pairs by 24h quote volume (minimum 5m USDT); entries at next 15m candle open; exits at +10.5% gross target, one of -3.5%/-5%/-7% stops or 24h; stop-first when both levels occur in one candle; 0.1% fee and 0.1% slippage per side; chronological 50/50 development and out-of-sample split.",
         "success_definition": "Acceptance requires at least 80% profitable trades in the out-of-sample period AND average net return of winning trades of at least +10.00%. The share of all trades that individually net +10.00% is also reported separately.",
         "universe": {"requested": UNIVERSE_SIZE, "downloaded": len(symbols), "symbols": symbols,
                      "min_quote_volume_24h_usdt": MIN_QUOTE_VOLUME},
@@ -452,7 +452,7 @@ async def strategy_research_run(refresh: bool = False):
         if not refresh:
             c = _conn()
             try:
-                row = c.execute("SELECT created_at_ms,payload_json FROM strategy_research_cache WHERE cache_key='v7'").fetchone()
+                row = c.execute("SELECT created_at_ms,payload_json FROM strategy_research_cache WHERE cache_key='v8'").fetchone()
                 if row and int(time.time()*1000)-row[0] < CACHE_SECONDS:
                     payload = json.loads(row[1])
                     payload["cached"] = True
@@ -462,7 +462,7 @@ async def strategy_research_run(refresh: bool = False):
         payload = await _run_research()
         c = _conn()
         try:
-            c.execute("INSERT INTO strategy_research_cache(cache_key,created_at_ms,payload_json) VALUES('v7',?,?) "
+            c.execute("INSERT INTO strategy_research_cache(cache_key,created_at_ms,payload_json) VALUES('v8',?,?) "
                       "ON CONFLICT(cache_key) DO UPDATE SET created_at_ms=excluded.created_at_ms,payload_json=excluded.payload_json",
                       (int(time.time()*1000), json.dumps(payload, separators=(",", ":"))))
             c.commit()
