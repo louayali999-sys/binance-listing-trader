@@ -804,15 +804,19 @@ NO_STOP_REPLAY_SLIPPAGE = 0.001
 
 def _build_no_stop_24h_replay(limit=108, lookback_hours=24):
     now = _now_ms()
-    since = now - lookback_hours * 60 * 60 * 1000
+    # A 24h forward replay can only use a signal cohort that is at least
+    # 24h old. Select the requested lookback window immediately before
+    # that maturity boundary (default: signals from 24h to 48h ago).
+    maturity_cutoff = now - 24 * 60 * 60 * 1000
+    cohort_start = maturity_cutoff - lookback_hours * 60 * 60 * 1000
     conn = _db()
     try:
         rows = conn.execute("""
             SELECT signal_id,symbol,strategy,signal_candle_ms,entry_time_ms,entry_price,status,outcomes_json
             FROM market_signal_outcomes
-            WHERE signal_candle_ms >= ?
+            WHERE signal_candle_ms >= ? AND signal_candle_ms < ?
             ORDER BY signal_candle_ms DESC LIMIT ?
-        """, (since, limit)).fetchall()
+        """, (cohort_start, maturity_cutoff, limit)).fetchall()
     finally:
         conn.close()
 
@@ -903,7 +907,7 @@ def _build_no_stop_24h_replay(limit=108, lookback_hours=24):
     return {
         "status": "ok",
         "method": {
-            "window": "Latest selected signals detected within the requested lookback; each trade is evaluated over its own first 24 hours after entry.",
+            "window": "Signals detected in the requested lookback window ending 24 hours before now, so their full forward 24h observation period has time to mature. Default cohort: signals from 24h to 48h ago.",
             "selection_limit": limit,
             "lookback_hours": lookback_hours,
             "entry": "Stored forward-only paper entry at the open of the first 1m candle after the signal.",
