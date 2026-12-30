@@ -228,7 +228,16 @@ def _parse_kline_archive(content):
                 if len(row) < 8:
                     continue
                 try:
-                    int(row[0]); int(row[6])
+                    open_ts = int(row[0])
+                    close_ts = int(row[6])
+                    # Binance Vision archive timestamps switched to microseconds;
+                    # the REST API still returns milliseconds.
+                    if open_ts > 10**14:
+                        open_ts //= 1000
+                    if close_ts > 10**14:
+                        close_ts //= 1000
+                    row[0] = str(open_ts)
+                    row[6] = str(close_ts)
                     result.append(row)
                 except (ValueError, TypeError):
                     continue
@@ -408,7 +417,7 @@ async def strategy_research_run(refresh: bool = False):
         if not refresh:
             c = _conn()
             try:
-                row = c.execute("SELECT created_at_ms,payload_json FROM strategy_research_cache WHERE cache_key='v3'").fetchone()
+                row = c.execute("SELECT created_at_ms,payload_json FROM strategy_research_cache WHERE cache_key='v4'").fetchone()
                 if row and int(time.time()*1000)-row[0] < CACHE_SECONDS:
                     payload = json.loads(row[1])
                     payload["cached"] = True
