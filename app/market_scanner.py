@@ -891,22 +891,24 @@ async def market_scanner_portfolio_replay():
         skipped_slots = 0
         skipped_cash = 0
         skipped_same_symbol = 0
-        # Process events chronologically; positions are held through the exit
-        # candle close, so a slot is not freed early within that minute.
         events = sorted(candidates, key=lambda x: (x["entry_ms"], x["signal_id"]))
+
+        def close_due_positions(cutoff_ms):
+            nonlocal cash, open_positions, trades, peak_equity, max_dd
+            due = [p for p in open_positions if p["exit_ms"] <= cutoff_ms]
+            if not due:
+                return
+            open_positions = [p for p in open_positions if p["exit_ms"] > cutoff_ms]
+            for pos in due:
+                cash += pos["stake"] * pos["net_factor"]
+                trades.append(pos)
+            equity_now = cash + sum(p["stake"] for p in open_positions)
+            peak_equity = max(peak_equity, equity_now)
+            if peak_equity > 0:
+                max_dd = max(max_dd, (peak_equity - equity_now) / peak_equity * 100)
+
         for candidate in events:
-            still_open = []
-            for pos in open_positions:
-                if pos["exit_ms"] <= candidate["entry_ms"]:
-                    cash += pos["stake"] * pos["net_factor"]
-                    trades.append(pos)
-                    equity_now = cash + sum(p["stake"] for p in still_open)
-                    peak_equity = max(peak_equity, equity_now)
-                    if peak_equity > 0:
-                        max_dd = max(max_dd, (peak_equity - equity_now) / peak_equity * 100)
-                else:
-                    still_open.append(pos)
-            open_positions = still_open
+            close_due_positions(candidate["entry_ms"])
             if any(p["symbol"] == candidate["symbol"] for p in open_positions):
                 skipped_same_symbol += 1
                 continue
@@ -921,13 +923,13 @@ async def market_scanner_portfolio_replay():
             open_positions.append({**candidate, "stake": stake})
             cash -= stake
 
-        for pos in sorted(open_positions, key=lambda x: x["exit_ms"]):
-            cash += pos["stake"] * pos["net_factor"]
-            trades.append(pos)
-            equity_now = cash + sum(p["stake"] for p in open_positions if p is not pos and p["exit_ms"] > pos["exit_ms"])
-            peak_equity = max(peak_equity, equity_now)
-            if peak_equity > 0:
-                max_dd = max(max_dd, (peak_equity - equity_now) / peak_equity * 100)
+        # Settle all remaining positions in exit-time groups. Mark open positions
+        # at cost until their simulated exit; this avoids overstating drawdown
+        # by temporarily omitting positions that have not yet been processed.
+        while open_positions:
+            next_exit = min(p["exit_ms"] for p in open_positions)
+            close_due_positions(next_exit)
+
         final_equity = cash
         wins = [t for t in trades if t["net_return_pct"] > 0]
         losses = [t for t in trades if t["net_return_pct"] < 0]
