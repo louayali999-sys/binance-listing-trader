@@ -1018,6 +1018,192 @@ def _build_no_stop_24h_replay(limit=500, lookback_hours=168):
     }
 
 
+
+def _build_two_strategy_24h_stop_replay():
+    """24h forward-only paper replay for the two selected strategies, with 5% stop."""
+    conn = _db()
+    try:
+        rows = conn.execute("""
+            SELECT o.signal_id,o.symbol,o.strategy,o.entry_time_ms,o.entry_price,
+                   o.status,o.outcomes_json
+            FROM market_signal_outcomes o
+            WHERE o.status='complete' AND o.entry_price IS NOT NULL
+              AND o.strategy IN ('MOMENTUM_CONTINUATION','CONSOLIDATION_BREAKOUT')
+            ORDER BY o.signal_candle_ms ASC
+        """).fetchall()
+    finally:
+        conn.close()
+
+    fee = 0.001
+    slippage = 0.001
+    buy_factor = (1 + slippage) * (1 + fee)
+    sell_factor = (1 - slippage) * (1 - fee)
+    targets = (10, 15, 20)
+    strategies = ("MOMENTUM_CONTINUATION", "CONSOLIDATION_BREAKOUT")
+    grouped = {s: [] for s in strategies}
+    excluded = {s: 0 for s in strategies}
+
+    for row in rows:
+        strategy = row["strategy"]
+        saved = json.loads(row["outcomes_json"] or "{}")
+        bars = saved.get("_bars", [])
+        entry_time = int(row["entry_time_ms"] or 0)
+        entry = float(row["entry_price"] or 0)
+        deadline = entry_time + 1440 * 60000
+        window = [b for b in bars if len(b) >= 6 and entry_time <= int(b[0]) < deadline]
+        if (entry <= 0 or "1440" not in saved or len(window) < 1435 or
+                int(window[0][0]) > entry_time or
+                int(window[-1][5]) < deadline - 60000):
+            excluded[strategy] += 1
+            continue
+
+        for target in targets:
+            stop_price = entry * 0.95
+            target_price = entry * (1 + target / 100)
+            exit_price = float(window[-1][4])
+            exit_type = "time_24h"
+            held_minutes = 1440
+            mae_low = min(float(b[3]) for b in window)
+            for index, bar in enumerate(window):
+                opn, high, low = float(bar[1]), float(bar[2]), float(bar[3])
+                # Gap handling: fill at the worse opening price if a level is crossed at open.
+                if opn <= stop_price:
+                    exit_price, exit_type = opn, "stop_gap"
+                elif opn >= target_price:
+                    exit_price, exit_type = opn, "target_gap"
+                # Conservative OHLC tie-break: if both levels occur in one minute, assume stop first.
+                elif low <= stop_price:
+                    exit_price, exit_type = stop_price, "stop"
+                elif high >= target_price:
+                    exit_price, exit_type = target_price, "target"
+                else:
+                    continue
+                held_minutes = index + 1
+                break
+
+            net_factor = (exit_price / entry) * sell_factor / buy_factor
+            grouped[strategy].append({
+                "signal_id": int(row["signal_id"]),
+                "symbol": row["symbol"],
+                "target_pct": target,
+                "exit_type": exit_type,
+                "net_return_pct": (net_factor - 1) * 100,
+                "held_minutes": held_minutes,
+                "mae_pct": (mae_low / entry - 1) * 100
+            })
+
+    def summarize(trades, allocation):
+        n = len(trades)
+        returns = [x["net_return_pct"] for x in trades]
+        wins = [x for x in returns if x > 0]
+        losses = [x for x in returns if x < 0]
+        avg = sum(returns) / n if n else None
+        return {
+            "sample_size": n,
+            "target_exits": sum(1 for x in trades if x["exit_type"].startswith("target")),
+            "stop_exits": sum(1 for x in trades if x["exit_type"].startswith("stop")),
+            "time_exits": sum(1 for x in trades if x["exit_type"] == "time_24h"),
+            "winners": len(wins), "losers": len(losses),
+            "win_rate_pct": round(len(wins) / n * 100, 2) if n else None,
+            "average_winner_pct": round(sum(wins) / len(wins), 3) if wins else None,
+            "average_loser_pct": round(sum(losses) / len(losses), 3) if losses else None,
+            "average_net_pct": round(avg, 3) if avg is not None else None,
+            "worst_trade_pct": round(min(returns), 3) if returns else None,
+            "average_holding_minutes": round(sum(x["held_minutes"] for x in trades) / n, 1) if n else None,
+            "average_adverse_excursion_pct": round(sum(x["mae_pct"] for x in trades) / n, 3) if n else None,
+            "allocated_capital_usdt": allocation if n else 0,
+            "net_pnl_usdt": round(allocation * avg / 100, 2) if n and avg is not None else 0
+        }
+
+    results = {}
+    for target in targets:
+        results[str(target)] = {
+            strategy: summarize([x for x in grouped[strategy] if x["target_pct"] == target], 500)
+            for strategy in strategies
+        }
+        a = results[str(target)]["MOMENTUM_CONTINUATION"]
+        b = results[str(target)]["CONSOLIDATION_BREAKOUT"]
+        combined_n = a["sample_size"] + b["sample_size"]
+        combined_pnl = a["net_pnl_usdt"] + b["net_pnl_usdt"]
+        results[str(target)]["combined_1000_usdt"] = {
+            "sample_size": combined_n,
+            "net_pnl_usdt": round(combined_pnl, 2),
+            "return_on_1000_pct": round(combined_pnl / 1000 * 100, 2),
+            "wins": a["winners"] + b["winners"],
+            "losses": a["losers"] + b["losers"],
+            "win_rate_pct": round((a["winners"] + b["winners"]) / combined_n * 100, 2) if combined_n else None
+        }
+
+    return {
+        "status": "ok",
+        "method": {
+            "horizon": "24 hours from the first 1m candle open after each signal",
+            "cohort": "All stored complete 24h outcomes for MOMENTUM_CONTINUATION and CONSOLIDATION_BREAKOUT",
+            "entry": "Stored forward-only entry at the open of the first 1m candle after the signal",
+            "exit": "Each target (10%, 15%, 20%) is an independent scenario; exit at first target, -5% stop, or 24h close",
+            "same_candle_rule": "If stop and target are both touched in one 1m candle, stop is assumed first",
+            "gap_rule": "If a 1m candle opens beyond a stop/target, use the opening price",
+            "costs": "0.1% fee and 0.1% slippage on each side",
+            "capital": "500 USDT allocated to each strategy, divided equally among that strategy's eligible signals; combined total 1,000 USDT",
+            "deduplication": "No signals removed; overlapping and repeated same-symbol signals remain in the statistical cohort",
+            "limitations": "OHLC paper simulation; actual order-book execution, liquidity and intraminute price path cannot be guaranteed"
+        },
+        "eligible_signals_found": len(rows),
+        "excluded_incomplete_by_strategy": excluded,
+        "results": results
+    }
+
+
+@router.get("/market-scanner/two-strategy-24h-stop-replay")
+async def market_scanner_two_strategy_24h_stop_replay():
+    return _build_two_strategy_24h_stop_replay()
+
+
+@router.get("/market-scanner/two-strategy-24h-stop-replay-report", response_class=HTMLResponse)
+async def market_scanner_two_strategy_24h_stop_replay_report():
+    data = _build_two_strategy_24h_stop_replay()
+    targets = []
+    for target, groups in data["results"].items():
+        for strategy, label in (
+            ("MOMENTUM_CONTINUATION", "استمرار الزخم"),
+            ("CONSOLIDATION_BREAKOUT", "اختراق التماسك")
+        ):
+            x = groups[strategy]
+            targets.append(
+                "<tr><td>{}%</td><td>{}</td><td>{}</td><td>{}</td><td>{:.1f}%</td><td>{}</td><td>{:+.3f}%</td><td>{:+.3f}%</td><td>{:+.3f}%</td><td>{:+.2f}</td></tr>".format(
+                    target, label, x["sample_size"], x["target_exits"], x["win_rate_pct"] or 0,
+                    x["stop_exits"], x["average_winner_pct"] or 0,
+                    x["average_loser_pct"] or 0, x["average_net_pct"] or 0, x["net_pnl_usdt"]
+                )
+            )
+    combined = []
+    for target, groups in data["results"].items():
+        x = groups["combined_1000_usdt"]
+        combined.append(
+            "<tr><td>{}%</td><td>{}</td><td>{}</td><td>{}</td><td>{:.1f}%</td><td>{:+.2f}</td><td>{:+.2f}%</td></tr>".format(
+                target, x["sample_size"], x["wins"], x["losses"], x["win_rate_pct"] or 0,
+                x["net_pnl_usdt"], x["return_on_1000_pct"]
+            )
+        )
+    html = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>اختبار استراتيجيتي 24 ساعة مع وقف 5%</title>
+<style>body{margin:0;padding:20px;background:#0b1220;color:#edf3fb;font:14px/1.8 Arial}main{max-width:1400px;margin:auto}
+.card{background:#121c2d;border:1px solid #293a52;border-radius:12px;padding:16px;margin:14px 0}
+.warn{background:#30291e;border:1px solid #765b2c;padding:14px;border-radius:10px;margin:14px 0}
+table{border-collapse:collapse;width:100%;min-width:900px}th,td{padding:10px;border-bottom:1px solid #293a52;text-align:center;white-space:nowrap}
+th{background:#17263a;color:#aebbd0}.scroll{overflow:auto}.muted{color:#9fb0c7;font-size:12px}
+</style></head><body><main><h1>اختبار استراتيجيتي استمرار الزخم واختراق التماسك — 24 ساعة</h1>
+<div class="warn"><b>إعدادات ثابتة:</b> دخول عند افتتاح أول شمعة دقيقة بعد الإشارة؛ هدف مستقل 10% أو 15% أو 20%؛ وقف خسارة 5%؛ خروج عند إغلاق 24 ساعة إذا لم يتحقق الهدف أو الوقف. الرسوم 0.1% والانزلاق 0.1% لكل جهة. إذا لمس الهدف والوقف في شمعة الدقيقة نفسها نحتسب الوقف أولاً. لا توجد أوامر حقيقية.</div>
+<div class="card"><b>الإشارات المكتملة المتاحة:</b> """ + str(data["eligible_signals_found"]) + """ · <b>المستبعد لعدم اكتمال 24 ساعة:</b> """ + str(sum(data["excluded_incomplete_by_strategy"].values())) + """</div>
+<div class="card"><h2>نتائج كل استراتيجية على حدة</h2><div class="scroll"><table><thead><tr><th>الهدف</th><th>الاستراتيجية</th><th>العينة</th><th>وصلت للهدف</th><th>نسبة الصفقات الرابحة</th><th>ضربت وقف 5%</th><th>متوسط الرابحة</th><th>متوسط الخاسرة</th><th>متوسط صافي الصفقة</th><th>صافي P&amp;L من 500 USDT</th></tr></thead><tbody>""" + "".join(targets) + """</tbody></table></div>
+<p class="muted">يُوزّع مبلغ 500 USDT بالتساوي على جميع إشارات كل استراتيجية في العينة؛ لا يُعاد استخدام رأس المال داخل الفترة.</p></div>
+<div class="card"><h2>الاستراتيجيتان معاً — رأس مال 1,000 USDT</h2><div class="scroll"><table><thead><tr><th>الهدف</th><th>إجمالي الصفقات</th><th>الرابحة</th><th>الخاسرة</th><th>نسبة النجاح</th><th>صافي الربح/الخسارة</th><th>العائد على 1,000</th></tr></thead><tbody>""" + "".join(combined) + """</tbody></table></div>
+<p class="muted">500 USDT لكل استراتيجية. هذا اختبار دفعة تاريخية موزعة بالتساوي، وليس محاكاة تسلسل رأس مال متاح لحظياً.</p></div>
+<div class="card"><h2>قواعد ومنهجية الاختبار</h2><p>كل هدف يُختبر كسيناريو مستقل. لا تُحذف الإشارات المتزامنة أو المتكررة من العينة. عند الفجوة السعرية نستخدم سعر افتتاح الشمعة. لا يمكن لبيانات OHLC إثبات ترتيب التنفيذ داخل الدقيقة أو ضمان السيولة الفعلية.</p><p>الإشارات غير المكتملة لا تدخل الحساب. هذا اختبار ورقي ولا يرسل أوامر إلى Binance.</p></div>
+<p class="muted">JSON: <a href="/market-scanner/two-strategy-24h-stop-replay">عرض البيانات الخام</a></p>
+</main></body></html>"""
+    return HTMLResponse(html)
+
 @router.get("/market-scanner/no-stop-24h-replay")
 async def market_scanner_no_stop_24h_replay(
     limit: int = Query(500, ge=1, le=1000),
