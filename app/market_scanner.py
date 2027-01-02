@@ -366,8 +366,13 @@ async def market_scanner_performance(limit: int = Query(100, ge=1, le=500)):
             FROM market_signal_outcomes ORDER BY signal_candle_ms DESC LIMIT ?
         """, (limit,)).fetchall()
         all_rows = conn.execute("""
-            SELECT strategy,outcomes_json FROM market_signal_outcomes
-            WHERE entry_price IS NOT NULL
+            SELECT o.signal_id,o.symbol,o.strategy,o.signal_candle_ms,o.entry_time_ms,
+                   o.entry_price,o.status,o.outcomes_json,
+                   s.score,s.compression_pct,s.volume_ratio,s.move_3m_pct,
+                   s.spread_pct,s.resistance,s.reference_price,s.payload_json
+            FROM market_signal_outcomes o
+            LEFT JOIN market_scanner_signals s ON s.id=o.signal_id
+            WHERE o.entry_price IS NOT NULL
         """).fetchall()
         target_summary = {}
         for horizon in HORIZONS_MINUTES:
@@ -402,6 +407,67 @@ async def market_scanner_performance(limit: int = Query(100, ge=1, le=500)):
             target_summary[str(horizon)] = {
                 "label": HORIZON_LABELS[horizon], "sample_size": len(eligible), "targets": by_target
             }
+        # Compare signal-time features of 24h target winners vs non-winners.
+        # This is descriptive research only; it does not change signal generation.
+        feature_names = ("score", "compression_pct", "volume_ratio", "move_3m_pct", "spread_pct")
+        def _feature_stats(items):
+            result = {}
+            for feature in feature_names:
+                values = []
+                for item in items:
+                    value = item[feature]
+                    if value is not None:
+                        try:
+                            number = float(value)
+                            if number == number and abs(number) != float("inf"):
+                                values.append(number)
+                        except (TypeError, ValueError):
+                            pass
+                values.sort()
+                if values:
+                    middle = len(values) // 2
+                    median = values[middle] if len(values) % 2 else (values[middle-1] + values[middle]) / 2
+                    result[feature] = {
+                        "n": len(values),
+                        "mean": round(sum(values) / len(values), 4),
+                        "median": round(median, 4),
+                        "min": round(values[0], 4),
+                        "max": round(values[-1], 4)
+                    }
+                else:
+                    result[feature] = {"n": 0, "mean": None, "median": None, "min": None, "max": None}
+            return result
+
+        feature_analysis = {}
+        for target_pct in range(10, 101, 5):
+            by_strategy = {}
+            for strategy in sorted({item["strategy"] for item in all_rows}):
+                winners, non_winners = [], []
+                for item in all_rows:
+                    if item["strategy"] != strategy:
+                        continue
+                    saved = json.loads(item["outcomes_json"] or "{}")
+                    horizon_data = saved.get("1440")
+                    if not horizon_data:
+                        continue
+                    (winners if float(horizon_data.get("close_return_pct_gross", -999)) >= target_pct else non_winners).append(item)
+                if not winners and not non_winners:
+                    continue
+                by_strategy[strategy] = {
+                    "sample_size": len(winners) + len(non_winners),
+                    "winners": len(winners),
+                    "non_winners": len(non_winners),
+                    "winner_rate_pct": round(len(winners) / (len(winners) + len(non_winners)) * 100, 2)
+                        if winners or non_winners else None,
+                    "winner_features": _feature_stats(winners),
+                    "non_winner_features": _feature_stats(non_winners)
+                }
+            feature_analysis[str(target_pct)] = {
+                "horizon": "24h final close",
+                "definition": "Winner means the final 24h close return from paper entry was at least the target; this is not an intraday high touch.",
+                "by_strategy": by_strategy
+            }
+
         return {
             "status": "ok",
             "evaluation_method": "Forward-only paper entry at the open of the first 1m candle after the signal. Incremental 1m candles are retained through 24h. Target reach uses candle highs; close confirmation uses the final close of each horizon. Fee estimate 0.1% per side; slippage and executable depth are not included.",
@@ -409,6 +475,7 @@ async def market_scanner_performance(limit: int = Query(100, ge=1, le=500)):
             "target_levels_pct": list(TARGET_LEVELS_PCT),
             "counts": {r["status"]: r["n"] for r in counts},
             "target_summary_by_horizon": target_summary,
+            "feature_analysis_24h_close_by_target": feature_analysis,
             "signals": [{**dict(r), "outcomes": json.loads(r["outcomes_json"])} for r in rows]
         }
     finally:
