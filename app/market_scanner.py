@@ -1020,7 +1020,7 @@ def _build_no_stop_24h_replay(limit=500, lookback_hours=168):
 
 
 def _build_two_strategy_24h_stop_replay():
-    """24h forward-only paper replay for the two selected strategies, with 5% stop."""
+    """24h forward-only paper replay for the two selected strategies, without stop-loss."""
     conn = _db()
     try:
         rows = conn.execute("""
@@ -1058,22 +1058,16 @@ def _build_two_strategy_24h_stop_replay():
             continue
 
         for target in targets:
-            stop_price = entry * 0.95
             target_price = entry * (1 + target / 100)
             exit_price = float(window[-1][4])
             exit_type = "time_24h"
             held_minutes = 1440
             mae_low = min(float(b[3]) for b in window)
             for index, bar in enumerate(window):
-                opn, high, low = float(bar[1]), float(bar[2]), float(bar[3])
-                # Gap handling: fill at the worse opening price if a level is crossed at open.
-                if opn <= stop_price:
-                    exit_price, exit_type = opn, "stop_gap"
-                elif opn >= target_price:
+                opn, high = float(bar[1]), float(bar[2])
+                # No stop-loss: exit only at target or at the 24h closing price.
+                if opn >= target_price:
                     exit_price, exit_type = opn, "target_gap"
-                # Conservative OHLC tie-break: if both levels occur in one minute, assume stop first.
-                elif low <= stop_price:
-                    exit_price, exit_type = stop_price, "stop"
                 elif high >= target_price:
                     exit_price, exit_type = target_price, "target"
                 else:
@@ -1101,7 +1095,7 @@ def _build_two_strategy_24h_stop_replay():
         return {
             "sample_size": n,
             "target_exits": sum(1 for x in trades if x["exit_type"].startswith("target")),
-            "stop_exits": sum(1 for x in trades if x["exit_type"].startswith("stop")),
+            "stop_exits": 0,
             "time_exits": sum(1 for x in trades if x["exit_type"] == "time_24h"),
             "winners": len(wins), "losers": len(losses),
             "win_rate_pct": round(len(wins) / n * 100, 2) if n else None,
@@ -1140,8 +1134,8 @@ def _build_two_strategy_24h_stop_replay():
             "horizon": "24 hours from the first 1m candle open after each signal",
             "cohort": "All stored complete 24h outcomes for MOMENTUM_CONTINUATION and CONSOLIDATION_BREAKOUT",
             "entry": "Stored forward-only entry at the open of the first 1m candle after the signal",
-            "exit": "Each target (10%, 15%, 20%) is an independent scenario; exit at first target, -5% stop, or 24h close",
-            "same_candle_rule": "If stop and target are both touched in one 1m candle, stop is assumed first",
+            "exit": "Each target (10%, 15%, 20%) is an independent scenario; exit at first target or 24h close; no stop-loss",
+            "same_candle_rule": "Not applicable: no stop-loss is used",
             "gap_rule": "If a 1m candle opens beyond a stop/target, use the opening price",
             "costs": "0.1% fee and 0.1% slippage on each side",
             "capital": "500 USDT allocated to each strategy, divided equally among that strategy's eligible signals; combined total 1,000 USDT",
@@ -1186,20 +1180,20 @@ async def market_scanner_two_strategy_24h_stop_replay_report():
             )
         )
     html = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>اختبار استراتيجيتي 24 ساعة مع وقف 5%</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>اختبار استراتيجيتي 24 ساعة دون وقف خسارة</title>
 <style>body{margin:0;padding:20px;background:#0b1220;color:#edf3fb;font:14px/1.8 Arial}main{max-width:1400px;margin:auto}
 .card{background:#121c2d;border:1px solid #293a52;border-radius:12px;padding:16px;margin:14px 0}
 .warn{background:#30291e;border:1px solid #765b2c;padding:14px;border-radius:10px;margin:14px 0}
 table{border-collapse:collapse;width:100%;min-width:900px}th,td{padding:10px;border-bottom:1px solid #293a52;text-align:center;white-space:nowrap}
 th{background:#17263a;color:#aebbd0}.scroll{overflow:auto}.muted{color:#9fb0c7;font-size:12px}
 </style></head><body><main><h1>اختبار استراتيجيتي استمرار الزخم واختراق التماسك — 24 ساعة</h1>
-<div class="warn"><b>إعدادات ثابتة:</b> دخول عند افتتاح أول شمعة دقيقة بعد الإشارة؛ هدف مستقل 10% أو 15% أو 20%؛ وقف خسارة 5%؛ خروج عند إغلاق 24 ساعة إذا لم يتحقق الهدف أو الوقف. الرسوم 0.1% والانزلاق 0.1% لكل جهة. إذا لمس الهدف والوقف في شمعة الدقيقة نفسها نحتسب الوقف أولاً. لا توجد أوامر حقيقية.</div>
+<div class="warn"><b>إعدادات ثابتة:</b> دخول عند افتتاح أول شمعة دقيقة بعد الإشارة؛ هدف مستقل 10% أو 15% أو 20%؛ لا يوجد وقف خسارة؛ الخروج عند أول وصول للهدف أو عند إغلاق 24 ساعة إذا لم يتحقق الهدف. الرسوم 0.1% والانزلاق 0.1% لكل جهة. لا توجد أوامر حقيقية.</div>
 <div class="card"><b>الإشارات المكتملة المتاحة:</b> """ + str(data["eligible_signals_found"]) + """ · <b>المستبعد لعدم اكتمال 24 ساعة:</b> """ + str(sum(data["excluded_incomplete_by_strategy"].values())) + """</div>
-<div class="card"><h2>نتائج كل استراتيجية على حدة</h2><div class="scroll"><table><thead><tr><th>الهدف</th><th>الاستراتيجية</th><th>العينة</th><th>وصلت للهدف</th><th>نسبة الصفقات الرابحة</th><th>ضربت وقف 5%</th><th>متوسط الرابحة</th><th>متوسط الخاسرة</th><th>متوسط صافي الصفقة</th><th>صافي P&amp;L من 500 USDT</th></tr></thead><tbody>""" + "".join(targets) + """</tbody></table></div>
+<div class="card"><h2>نتائج كل استراتيجية على حدة</h2><div class="scroll"><table><thead><tr><th>الهدف</th><th>الاستراتيجية</th><th>العينة</th><th>وصلت للهدف</th><th>نسبة الصفقات الرابحة</th><th>ضربت وقف الخسارة</th><th>متوسط الرابحة</th><th>متوسط الخاسرة</th><th>متوسط صافي الصفقة</th><th>صافي P&amp;L من 500 USDT</th></tr></thead><tbody>""" + "".join(targets) + """</tbody></table></div>
 <p class="muted">يُوزّع مبلغ 500 USDT بالتساوي على جميع إشارات كل استراتيجية في العينة؛ لا يُعاد استخدام رأس المال داخل الفترة.</p></div>
 <div class="card"><h2>الاستراتيجيتان معاً — رأس مال 1,000 USDT</h2><div class="scroll"><table><thead><tr><th>الهدف</th><th>إجمالي الصفقات</th><th>الرابحة</th><th>الخاسرة</th><th>نسبة النجاح</th><th>صافي الربح/الخسارة</th><th>العائد على 1,000</th></tr></thead><tbody>""" + "".join(combined) + """</tbody></table></div>
 <p class="muted">500 USDT لكل استراتيجية. هذا اختبار دفعة تاريخية موزعة بالتساوي، وليس محاكاة تسلسل رأس مال متاح لحظياً.</p></div>
-<div class="card"><h2>قواعد ومنهجية الاختبار</h2><p>كل هدف يُختبر كسيناريو مستقل. لا تُحذف الإشارات المتزامنة أو المتكررة من العينة. عند الفجوة السعرية نستخدم سعر افتتاح الشمعة. لا يمكن لبيانات OHLC إثبات ترتيب التنفيذ داخل الدقيقة أو ضمان السيولة الفعلية.</p><p>الإشارات غير المكتملة لا تدخل الحساب. هذا اختبار ورقي ولا يرسل أوامر إلى Binance.</p></div>
+<div class="card"><h2>قواعد ومنهجية الاختبار</h2><p>كل هدف يُختبر كسيناريو مستقل دون وقف خسارة. لا تُحذف الإشارات المتزامنة أو المتكررة من العينة. عند الفجوة السعرية نستخدم سعر افتتاح الشمعة. لا يمكن لبيانات OHLC إثبات ترتيب التنفيذ داخل الدقيقة أو ضمان السيولة الفعلية.</p><p>الإشارات غير المكتملة لا تدخل الحساب. هذا اختبار ورقي ولا يرسل أوامر إلى Binance.</p></div>
 <p class="muted">JSON: <a href="/market-scanner/two-strategy-24h-stop-replay">عرض البيانات الخام</a></p>
 </main></body></html>"""
     return HTMLResponse(html)
